@@ -2889,8 +2889,13 @@ bool DomDownToolPreview::ExportTaskManager::RunGisExport(
     options.vectorDownload.SetGisSpatialRange(ExportGisSpatialRange(configuration));
     options.vectorDownload.zoom = configuration.zoom;
     options.vectorDownload.includeBaseLayers = true;
+    // 道路、铁路名称和 POI 一样在高德标注图层里。
     options.vectorDownload.includeLabels =
-        categories.contains(DownTool::AmapVectorRenderCategory::Point);
+        std::ranges::any_of(categories, [](DownTool::AmapVectorRenderCategory category)
+        {
+            return category == DownTool::AmapVectorRenderCategory::Point ||
+                DownTool::HasLineLabels(category);
+        });
     options.vectorDownload.maxConcurrency = 0;
     options.vectorDownload.SetProcessingProgressCallback(
         [this, taskId = queuedExport.taskId, stepIndex, stepCount, groupName](
@@ -3181,6 +3186,8 @@ bool DomDownToolPreview::ExportTaskManager::RunBuildingFbxExport(
     options.includeBaseLayers = true;
     options.includeLabels = false;
     ConfigureGisVectorSources(options, configuration.GetExecutionVectorSources());
+    // 建筑模型只用建筑面，不需要补充下载行政地名。
+    options.SetAdministrativeLabelLevels({});
     options.maxConcurrency = 0;
     const auto sourceFilter = options.GetFeatureFilter();
     options.SetFeatureFilter(

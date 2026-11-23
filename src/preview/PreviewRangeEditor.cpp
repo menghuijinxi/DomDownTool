@@ -97,6 +97,8 @@ void DomDownToolPreview::PreviewController::SyncRangeEditor(skui::Runtime& runti
                              rangeDrawShape_ == RangeDrawShape::Rectangle);
     UpdateRangeEditorUi(runtime);
     requestRedraw();
+    // 框选范围是最不想丢的状态，变化后立即落盘，软件异常退出也能恢复。
+    PersistSessionState(false);
 }
 
 bool DomDownToolPreview::PreviewController::ConvertRadiusToRegion(skui::Runtime& runtime)

@@ -26,6 +26,7 @@
 #include "preview/MapHoverRefreshThrottle.h"
 #include "preview/MapRenderer.h"
 #include "preview/DownloadRangeEditor.h"
+#include "preview/PreviewSession.h"
 #include "preview/TianDiTuMultidateWebViewSession.h"
 #include "preview/WaybackCatalog.h"
 
@@ -276,6 +277,10 @@ protected:
         HWND window, UINT message, WPARAM wParam, LPARAM lParam, skui::Runtime& runtime);
     void UpdateRangeEditorUi(skui::Runtime& runtime);
     void SyncRangeEditor(skui::Runtime& runtime);
+    // 启动时恢复上次关闭前的预览状态；关闭窗口时强制保存，框选范围变化时节流保存。
+    void RestoreSessionState(skui::Runtime& runtime);
+    [[nodiscard]] PreviewSessionState CaptureSessionState() const;
+    void PersistSessionState(bool force);
     void BeginExportRangeEditing(skui::Runtime& runtime);
     void FinishExportRangeEditing(skui::Runtime& runtime, bool apply);
     void CompleteRangeDrawing(skui::Runtime& runtime);
@@ -471,6 +476,9 @@ protected:
     std::string rangePreviewKmlBackup_;
     DownTool::LonLat rangePreviewCenterBackup_;
     double rangePreviewZoomBackup_ = 15.;
+    std::string lastSavedSession_;
+    std::chrono::steady_clock::time_point lastSessionSaveTime_{};
+    bool sessionRestored_ = false;
 
 private:
     std::vector<DownTool::WaybackRelease> waybackReleases_;

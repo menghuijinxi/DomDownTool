@@ -10,6 +10,7 @@
 #include <mutex>
 #include <numbers>
 #include <optional>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -1005,15 +1006,23 @@ bool verifyTencentSources(const std::filesystem::path& testRoot)
     const auto& point = decoded.features[0].geometryParts[0][0];
     options.centerWgs84 = {point.longitude, point.latitude};
     options.radiusMeters = 50.;
-    for (const auto& selected : TencentVectorDownloader::SelectTiles(options))
+    // 大图按输出瓦片的外接矩形取数，比 GeoJSON 等组件的取数范围大；两种范围的瓦片都放入缓存，
+    // 保证测试不联网。
+    auto coveredOptions = options;
+    coveredOptions.zoom = 18;
+    coveredOptions = AmapVectorPngDownloader::CoverOutputTiles(coveredOptions);
+    for (const auto& seedOptions : {options, coveredOptions})
     {
-        const auto path = options.GetTencentCachePath() / "v405-style100-compress1" /
-            std::to_string(selected.zoom) / std::to_string(selected.x) /
-            (std::to_string(selected.y) + ".json");
-        std::filesystem::create_directories(path.parent_path());
-        std::ofstream output(path, std::ios::binary);
-        output << (selected.x == tile.x && selected.y == tile.y
-            ? payload : "{\"ret\":0,\"features\":[]}");
+        for (const auto& selected : TencentVectorDownloader::SelectTiles(seedOptions))
+        {
+            const auto path = options.GetTencentCachePath() / "v405-style100-compress1" /
+                std::to_string(selected.zoom) / std::to_string(selected.x) /
+                (std::to_string(selected.y) + ".json");
+            std::filesystem::create_directories(path.parent_path());
+            std::ofstream output(path, std::ios::binary);
+            output << (selected.x == tile.x && selected.y == tile.y
+                ? payload : "{\"ret\":0,\"features\":[]}");
+        }
     }
     ExportConfiguration configuration;
     configuration.centerWgs84 = options.centerWgs84;
@@ -1083,6 +1092,242 @@ bool verifyTencentSources(const std::filesystem::path& testRoot)
         "任务恢复后丢失腾讯来源");
 }
 
+bool verifyGisImageSpatialRange()
+{
+    using namespace DomDownToolPreview;
+    using namespace DownTool;
+    using postprocess_test::Require;
+    ExportConfiguration configuration;
+    configuration.rangeMode = ExportRangeMode::CustomPolygon;
+    configuration.zoom = 12;
+    configuration.polygonsWgs84 = {{{106.1, 40.39}, {107.37, 40.39}, {107.37, 39.85}, {106.1, 39.85}}};
+    DownloadRegion exclude;
+    exclude.SetRole(DownloadRegionRole::ExcludeGis);
+    exclude.SetVertices({{106.5, 40.1}, {106.6, 40.1}, {106.6, 40.0}, {106.5, 40.0}});
+    configuration.SetDownloadRegions({exclude});
+    const GisSpatialRange range = ExportGisImageSpatialRange(configuration);
+    const double tile = 360. / 4096.;
+    if (!Require(range.GetIncludedPolygons().size() == 1 &&
+                     range.GetExcludedPolygons().size() == 1,
+                 "图片输出范围应只有一个外扩矩形，并保留 GIS 排除区"))
+    {
+        return false;
+    }
+    double west = 180.;
+    double east = -180.;
+    double south = 90.;
+    double north = -90.;
+    for (const LonLat& point : range.GetIncludedPolygons().front())
+    {
+        west = std::min(west, point.lon);
+        east = std::max(east, point.lon);
+        south = std::min(south, point.lat);
+        north = std::max(north, point.lat);
+    }
+    // 外扩一个 12 级瓦片，覆盖卫星图那些与多边形相交的完整瓦片。
+    return Require(std::abs(west - (106.1 - tile)) < 1e-9 && std::abs(east - (107.37 + tile)) < 1e-9 &&
+                       std::abs(south - (39.85 - tile)) < 1e-9 &&
+                       std::abs(north - (40.39 + tile)) < 1e-9,
+                   "图片输出范围没有按一个瓦片外扩");
+}
+
+bool verifyAdministrativeLevelSources(const std::filesystem::path& testRoot)
+{
+    using namespace DomDownToolPreview;
+    using namespace DownTool;
+    using postprocess_test::Require;
+    ExportSourceEntry amapAdmin;
+    amapAdmin.id = "gis.admin";
+    amapAdmin.name = "高德·行政地名";
+    amapAdmin.kind = ExportSourceKind::Gis;
+    amapAdmin.gisCategory = AmapVectorRenderCategory::Point;
+    amapAdmin.SetAdministrativeLevels(AdministrativeLevels{AdministrativeLevel::County});
+    ExportSourceEntry tencentAdmin = amapAdmin;
+    tencentAdmin.id = "gis.tencent.admin";
+    tencentAdmin.name = "腾讯·行政地名";
+    tencentAdmin.SetAdministrativeLevels(std::nullopt);
+    ExportSourceEntry amapPoint = amapAdmin;
+    amapPoint.id = "gis.point";
+    amapPoint.name = "高德·点";
+    amapPoint.SetAdministrativeLevels(std::nullopt);
+    const auto point = [](VectorDataSource source, uint32_t mainKey, uint32_t subKey,
+                          const std::string& name)
+    {
+        AmapVectorFeature feature;
+        feature.SetDataSource(source);
+        feature.geometryType = AmapVectorGeometryType::Point;
+        feature.layerName = "poi";
+        feature.mainKey = mainKey;
+        feature.subKey = subKey;
+        feature.names = {{name, "zh"}};
+        return feature;
+    };
+    const auto amapCounty = point(VectorDataSource::Amap, 10002, 8, "易县");
+    const auto amapTown = point(VectorDataSource::Amap, 10002, 9, "南口镇");
+    const auto amapShop = point(VectorDataSource::Amap, 12024, 554, "便民超市");
+    const auto tencentTown = point(VectorDataSource::Tencent, 65544, 0, "王安镇");
+    const auto tencentCounty = point(VectorDataSource::Tencent, 65542, 0, "涞水县");
+
+    // 只添加“行政地名”：普通 POI 不导出；腾讯未手动选择，按 18 级默认取乡镇和村。
+    AmapVectorDownloadOptions adminOnly;
+    adminOnly.zoom = 18;
+    ConfigureGisVectorSources(adminOnly, {amapAdmin, tencentAdmin});
+    const auto& onlyFilter = adminOnly.GetFeatureFilter();
+    const auto& configured = adminOnly.GetAdministrativeLabelLevels();
+    if (!Require(onlyFilter(amapCounty) && !onlyFilter(amapTown) && !onlyFilter(amapShop) &&
+                     onlyFilter(tencentTown) && !onlyFilter(tencentCounty),
+                 "行政地名图源单独使用时应只保留选中等级的行政地名") ||
+        !Require(configured.at(VectorDataSource::Amap) ==
+                         AdministrativeLevels{AdministrativeLevel::County} &&
+                     configured.at(VectorDataSource::Tencent) ==
+                         DefaultAdministrativeLevelsForZoom(18),
+                 "行政地名等级没有传给下载器"))
+    {
+        return false;
+    }
+    // 同时添加“点”：普通 POI 照常导出，行政地名仍按等级筛选。
+    AmapVectorDownloadOptions withPoints;
+    withPoints.zoom = 18;
+    ConfigureGisVectorSources(withPoints, {amapAdmin, amapPoint});
+    if (!Require(withPoints.GetFeatureFilter()(amapShop) &&
+                     withPoints.GetFeatureFilter()(amapCounty) &&
+                     !withPoints.GetFeatureFilter()(amapTown),
+                 "同时选择“点”时普通 POI 不应被行政地名图源过滤"))
+    {
+        return false;
+    }
+
+    const auto root = testRoot / "administrative-levels";
+    std::filesystem::create_directories(root);
+    struct RestoreDirectory
+    {
+        ~RestoreDirectory() { std::filesystem::current_path(previous_); }
+    protected:
+        std::filesystem::path previous_ = std::filesystem::current_path();
+    } restoreDirectory;
+    std::filesystem::current_path(root);
+    // 18 级缓存瓦片：区县、乡镇和普通餐馆。区县应改由 12 级补充数据提供，避免重复。
+    const AmapVectorTile tile{215849, 99348, 18};
+    const std::string payload =
+        "{\"ret\":0,\"features\":[[65542,[100,100],\"易县\"],"
+        "[65544,[110,100],\"王安镇\"],[65601,[120,100],\"某某饭店\"]]}";
+    AmapVectorDecodedData decoded;
+    std::string error;
+    if (!Require(TencentVectorDecoder::DecodeEnvelope(payload, tile, decoded, error) &&
+                     decoded.features.size() == 3,
+                 "腾讯行政地名样例解码失败：" + error))
+    {
+        return false;
+    }
+    const auto& anchor = decoded.features[0].geometryParts[0][0];
+    AmapVectorDownloadOptions tileOptions;
+    tileOptions.centerWgs84 = {anchor.longitude, anchor.latitude};
+    tileOptions.radiusMeters = 50.;
+    const auto seedTiles = [&tileOptions](uint32_t dataZoom, const AmapVectorTile& target,
+                                          const std::string& targetPayload)
+    {
+        auto zoomOptions = tileOptions;
+        zoomOptions.SetTencentDataZoom(dataZoom);
+        for (const auto& selected : TencentVectorDownloader::SelectTiles(zoomOptions))
+        {
+            const auto path = tileOptions.GetTencentCachePath() / "v405-style100-compress1" /
+                std::to_string(selected.zoom) / std::to_string(selected.x) /
+                (std::to_string(selected.y) + ".json");
+            std::filesystem::create_directories(path.parent_path());
+            std::ofstream output(path, std::ios::binary);
+            output << (selected.x == target.x && selected.y == target.y
+                ? targetPayload : "{\"ret\":0,\"features\":[]}");
+        }
+    };
+    seedTiles(18, tile, payload);
+    // 12 级补充数据：同一位置的区县名称，局部坐标由同一 GCJ-02 位置换算。
+    constexpr uint32_t supplementZoom = 12;
+    if (!Require(ResolveAdministrativeLabelDataZoom(VectorDataSource::Tencent,
+                                                    AdministrativeLevel::County, 18) ==
+                     supplementZoom,
+                 "腾讯 18 级导出的区县补充层级不是 12"))
+    {
+        return false;
+    }
+    const auto gcj = GCJ02GoogleDownBase::WGS84ToGCJ02({anchor.longitude, anchor.latitude});
+    const double scale = std::ldexp(1., static_cast<int>(supplementZoom));
+    const double worldX = (gcj.lon + 180.) / 360. * scale;
+    const double latitude = gcj.lat * std::numbers::pi / 180.;
+    const double worldY =
+        (1. - std::asinh(std::tan(latitude)) / std::numbers::pi) / 2. * scale;
+    const AmapVectorTile supplementTile{static_cast<uint32_t>(worldX),
+                                        static_cast<uint32_t>(worldY), supplementZoom};
+    const std::string supplementPayload = fmt::format(
+        "{{\"ret\":0,\"features\":[[65542,[{:.6f},{:.6f}],\"易县\"]]}}",
+        (worldX - std::floor(worldX)) * 256., (worldY - std::floor(worldY)) * 256.);
+    seedTiles(supplementZoom, supplementTile, supplementPayload);
+
+    ExportConfiguration configuration;
+    configuration.centerWgs84 = tileOptions.centerWgs84;
+    configuration.radiusMeters = tileOptions.radiusMeters;
+    configuration.zoom = 18;
+    configuration.outputRoot = root / "output";
+    ExportSourceEntry tencentCountyOnly = tencentAdmin;
+    tencentCountyOnly.SetAdministrativeLevels(AdministrativeLevels{AdministrativeLevel::County});
+    tencentCountyOnly.SetAdministrativeLabelScale(4.);
+    const auto scales = AdministrativeLabelScales({amapPoint, tencentCountyOnly});
+    if (!Require(scales.size() == 1 && scales.at(VectorDataSource::Tencent) == 4.,
+                 "行政地名字号倍数没有按图源传给渲染"))
+    {
+        return false;
+    }
+    ExportContentGroup group;
+    group.id = "admin";
+    group.name = "行政";
+    ExportComponent component;
+    component.id = "geojson";
+    component.kind = ExportComponentKind::GeoJson;
+    component.sources = {tencentCountyOnly};
+    component.fitAdministrativeLabelsToImage = true;
+    component.gisLineScale = 2.5;
+    group.components = {component};
+    configuration.groups = {group};
+    const auto recordsPath = root / "records.json";
+    std::string id;
+    {
+        ExportTaskManager manager({}, recordsPath);
+        id = manager.Enqueue(configuration);
+        if (!Require(waitForFinished(manager, id), "行政地名导出未结束"))
+        {
+            return false;
+        }
+        const auto records = manager.GetRecords();
+        const auto* record = findRecord(records, id);
+        const auto output = ExportTaskOutputRoot(configuration, id) / std::filesystem::u8path("行政");
+        const auto json = loadJsonFile(output / "GeoJSON" / std::filesystem::u8path("数据.geojson"));
+        std::vector<std::string> names;
+        for (const auto& feature : json["features"])
+        {
+            names.push_back(feature["properties"]["names"][0]["text"].get<std::string>());
+        }
+        if (!Require(record && record->state == ExportTaskState::Succeeded,
+                     "行政地名导出失败：" + (record ? record->error : "无记录")) ||
+            !Require(names == std::vector<std::string>{"易县"},
+                     "GeoJSON 应只含补充层级提供的一个区县名称，不含乡镇和餐馆"))
+        {
+            return false;
+        }
+    }
+    ExportTaskManager restored({}, recordsPath);
+    const auto records = restored.GetRecords();
+    const auto* record = findRecord(records, id);
+    return Require(record && record->configuration &&
+                       record->configuration->groups[0].components[0].sources[0]
+                               .GetAdministrativeLevels() ==
+                           AdministrativeLevels{AdministrativeLevel::County} &&
+                       record->configuration->groups[0].components[0].sources[0]
+                               .GetAdministrativeLabelScale() == 4. &&
+                       record->configuration->groups[0].components[0]
+                           .fitAdministrativeLabelsToImage &&
+                       record->configuration->groups[0].components[0].gisLineScale == 2.5,
+                   "任务恢复后丢失手动选择的行政地名等级或字号倍数");
+}
+
 bool verifyBaiduSources(const std::filesystem::path& testRoot)
 {
     using namespace DomDownToolPreview;
@@ -1127,6 +1372,10 @@ bool verifyBaiduSources(const std::filesystem::path& testRoot)
     options.centerWgs84 = BaiduVectorTileGrid::LocalToWgs84(tile, 50, 50);
     options.radiusMeters = 150.;
     baidu_vector_test::SeedCache(options, tile);
+    // 大图按输出瓦片的外接矩形取数，同样放入缓存，保证测试不联网。
+    auto coveredOptions = options;
+    coveredOptions.zoom = 19;
+    baidu_vector_test::SeedCache(AmapVectorPngDownloader::CoverOutputTiles(coveredOptions), tile);
     ExportConfiguration configuration;
     configuration.centerWgs84 = options.centerWgs84;
     configuration.radiusMeters = options.radiusMeters;
@@ -2794,6 +3043,7 @@ bool runTest()
         changeCount.load(std::memory_order_relaxed) >= 3,
         "导出任务状态变化没有通知界面") &&
         verifySeaLevelExports(testRoot) && verifyTencentSources(testRoot) &&
+        verifyGisImageSpatialRange() && verifyAdministrativeLevelSources(testRoot) &&
         verifyBaiduSources(testRoot) && verifyShapefileTask(testRoot) &&
         verifyImportedShapefileTask(testRoot);
 }

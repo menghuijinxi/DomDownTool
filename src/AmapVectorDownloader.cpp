@@ -9,6 +9,7 @@
 #include <fstream>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <thread>
 #include <utility>
@@ -250,13 +251,18 @@ namespace
         return true;
     }
 
+    // 高德对境外瓦片返回该错误码；境内外交界处的下载范围会碰到，应视为无数据而不是失败。
+    constexpr std::string_view kAmapOverseaForbidden = "TILE_ACCESS_OVERSEA_FORBIDDEN";
+
     bool RequestSignedTileUrl(
         const DownTool::AmapVectorDownloadOptions& options,
         const DownTool::AmapVectorTile& tile,
         uint32_t type,
         std::string& signedUrl,
+        bool& outsideServiceArea,
         std::string& error)
     {
+        outsideServiceArea = false;
         const std::string tileJson = "[{\"id\":\"" + MakeTileId(tile) +
             "\",\"type\":" + std::to_string(type) +
             ",\"contain_range\":" + std::to_string(options.containRange) + "}]";
@@ -300,6 +306,11 @@ namespace
         if (readString("status") != "1")
         {
             std::string information = readString("info");
+            if (information == kAmapOverseaForbidden)
+            {
+                outsideServiceArea = true;
+                return false;
+            }
             if (information.empty())
             {
                 information = readString("infocode");
@@ -379,6 +390,20 @@ namespace
         return true;
     }
 
+    // get_tile 的 type：1 为基础图层，2 为标注图层。
+    constexpr uint32_t kAmapLabelTileType = 2;
+
+    void MarkLabelOnlyLines(DownTool::AmapVectorDecodedData& decodedData)
+    {
+        for (DownTool::AmapVectorFeature& feature : decodedData.features)
+        {
+            if (feature.geometryType == DownTool::AmapVectorGeometryType::LineString)
+            {
+                feature.SetLabelOnly(true);
+            }
+        }
+    }
+
     struct AmapVectorDownloadTask
     {
         DownTool::AmapVectorTile tile;
@@ -431,9 +456,17 @@ namespace
         if (!cacheHit)
         {
             std::string signedUrl;
-            if (!RequestSignedTileUrl(options, task.tile, task.type, signedUrl, result.error))
+            bool outsideServiceArea = false;
+            if (!RequestSignedTileUrl(
+                    options, task.tile, task.type, signedUrl, outsideServiceArea, result.error))
             {
-                return false;
+                if (!outsideServiceArea)
+                {
+                    return false;
+                }
+                // 境外瓦片按空瓦片处理，不写缓存，以便高德日后开放时能重新获取。
+                result.success = true;
+                return true;
             }
             if (!DownloadTileEnvelope(signedUrl, envelope, result.error))
             {
@@ -451,6 +484,10 @@ namespace
             }
         }
 
+        if (task.type == kAmapLabelTileType)
+        {
+            MarkLabelOnlyLines(tileData);
+        }
         result.cacheHit = cacheHit;
         result.decodedData = std::move(tileData);
         result.success = true;
@@ -482,6 +519,81 @@ namespace
             return false;
         }
         return true;
+    }
+
+    // 下载范围（多边形或中心半径外接矩形）作为纳入范围，叠加调用方的排除区。
+    bool MakeBoundedSpatialRange(
+        const DownTool::AmapVectorDownloadOptions& options,
+        DownTool::GisSpatialRange& range,
+        std::string& error)
+    {
+        range = options.GetGisSpatialRange();
+        if (!range.GetIncludedPolygons().empty())
+        {
+            return true;
+        }
+        if (!options.polygonsWgs84.empty())
+        {
+            range.SetIncludedPolygons(options.polygonsWgs84);
+            return true;
+        }
+        const auto bounds =
+            DownTool::CalculateGeographicBounds(options.centerWgs84, options.radiusMeters);
+        if (!bounds)
+        {
+            error = "GIS 下载范围无效。";
+            return false;
+        }
+        range.SetIncludedPolygons(
+            {{{bounds->west, bounds->south}, {bounds->east, bounds->south},
+              {bounds->east, bounds->north}, {bounds->west, bounds->north}}});
+        return true;
+    }
+
+    uint32_t MainDataZoom(
+        const DownTool::AmapVectorDownloadOptions& options, DownTool::VectorDataSource source)
+    {
+        switch (source)
+        {
+        case DownTool::VectorDataSource::Tencent:
+            return options.GetTencentDataZoom();
+        case DownTool::VectorDataSource::Baidu:
+            return options.GetBaiduDataZoom();
+        default:
+            return DownTool::AmapVectorTileGrid::ResolveDataZoom(options.zoom);
+        }
+    }
+
+    // 高德按显示层级请求，取一个映射到目标 PBF 数据层级的显示层级。
+    uint32_t AmapDisplayZoomForDataZoom(uint32_t dataZoom)
+    {
+        switch (dataZoom)
+        {
+        case 3:
+            return 4;
+        case 12:
+            return 13;
+        case 14:
+            return 15;
+        default:
+            return dataZoom;
+        }
+    }
+
+    bool IsSelectedSource(
+        const DownTool::AmapVectorDownloadOptions& options, DownTool::VectorDataSource source)
+    {
+        switch (source)
+        {
+        case DownTool::VectorDataSource::Tencent:
+            return options.GetIncludeTencentSource();
+        case DownTool::VectorDataSource::Baidu:
+            return options.GetIncludeBaiduSource();
+        case DownTool::VectorDataSource::Amap:
+            return options.GetIncludeAmapSource();
+        default:
+            return false;
+        }
     }
 }
 
@@ -524,6 +636,10 @@ DownTool::AmapVectorDownloadResult DownTool::AmapVectorDownloader::DownloadTiles
     const AmapVectorDownloadOptions& options,
     std::vector<AmapVectorTile> selectedTiles) const
 {
+    if (!options.GetAdministrativeLabelLevels().empty())
+    {
+        return DownloadWithAdministrativeLabels(options, std::move(selectedTiles));
+    }
     if (!options.GetShapefiles().empty() || options.GetIncludeTencentSource() ||
         options.GetIncludeBaiduSource())
     {
@@ -548,7 +664,7 @@ DownTool::AmapVectorDownloadResult DownTool::AmapVectorDownloader::DownloadTiles
     }
     if (options.includeLabels)
     {
-        tileTypes.push_back(2);
+        tileTypes.push_back(kAmapLabelTileType);
     }
 
     std::vector<AmapVectorDownloadTask> tasks;
@@ -770,6 +886,134 @@ DownTool::AmapVectorDownloadResult DownTool::AmapVectorDownloader::DownloadTiles
     return result;
 }
 
+DownTool::AmapVectorDownloadResult DownTool::AmapVectorDownloader::DownloadWithAdministrativeLabels(
+    const AmapVectorDownloadOptions& options, std::vector<AmapVectorTile> selectedTiles) const
+{
+    struct ProviderPlan
+    {
+        AdministrativeLevels mainLevels;
+        std::vector<AdministrativeLabelSupplement> supplements;
+    };
+    std::map<VectorDataSource, ProviderPlan> plans;
+    for (const auto& [source, levels] : options.GetAdministrativeLabelLevels())
+    {
+        if (!IsSelectedSource(options, source))
+        {
+            continue;
+        }
+        const uint32_t mainZoom = MainDataZoom(options, source);
+        ProviderPlan plan;
+        for (const AdministrativeLevel level : levels)
+        {
+            if (ResolveAdministrativeLabelDataZoom(source, level, mainZoom) == mainZoom)
+            {
+                plan.mainLevels.insert(level);
+            }
+        }
+        plan.supplements = PlanAdministrativeLabelSupplements(source, levels, mainZoom);
+        plans.emplace(source, std::move(plan));
+    }
+
+    // 主数据只保留在当前层级读取的等级；其余等级由补充下载提供，避免同一地名出现两次。
+    auto base = options;
+    base.SetAdministrativeLabelLevels({});
+    const auto callerFilter = options.GetFeatureFilter();
+    base.SetFeatureFilter([callerFilter, plans](const AmapVectorFeature& feature)
+    {
+        if (callerFilter && !callerFilter(feature))
+        {
+            return false;
+        }
+        const auto plan = plans.find(feature.GetDataSource());
+        if (plan == plans.end())
+        {
+            return true;
+        }
+        const std::optional<AdministrativeLevel> level = ClassifyAdministrativeLabel(feature);
+        return !level || plan->second.mainLevels.contains(*level);
+    });
+    AmapVectorDownloadResult result = DownloadTiles(base, std::move(selectedTiles));
+    if (!result.success)
+    {
+        return result;
+    }
+
+    GisSpatialRange boundedRange;
+    if (!MakeBoundedSpatialRange(options, boundedRange, result.error))
+    {
+        result.success = false;
+        return result;
+    }
+    for (const auto& [source, plan] : plans)
+    {
+        for (const AdministrativeLabelSupplement& supplement : plan.supplements)
+        {
+            auto extra = base;
+            extra.SetShapefiles({});
+            extra.SetIncludeAmapSource(source == VectorDataSource::Amap);
+            extra.SetIncludeTencentSource(source == VectorDataSource::Tencent);
+            extra.SetIncludeBaiduSource(source == VectorDataSource::Baidu);
+            // 高德行政地名只在标注图层；腾讯、百度的地名点分布在基础图层和文字图层。
+            extra.includeBaseLayers = source != VectorDataSource::Amap;
+            extra.includeLabels = true;
+            extra.progressCallback = {};
+            extra.SetProcessingProgressCallback({});
+            if (source == VectorDataSource::Amap)
+            {
+                extra.zoom = AmapDisplayZoomForDataZoom(supplement.dataZoom);
+            }
+            else if (source == VectorDataSource::Tencent)
+            {
+                extra.SetTencentDataZoom(supplement.dataZoom);
+            }
+            else
+            {
+                extra.SetBaiduDataZoom(supplement.dataZoom);
+            }
+            const AdministrativeLevels levels = supplement.levels;
+            extra.SetFeatureFilter([callerFilter, levels](const AmapVectorFeature& feature)
+            {
+                const std::optional<AdministrativeLevel> level = ClassifyAdministrativeLabel(feature);
+                return level && levels.contains(*level) && (!callerFilter || callerFilter(feature));
+            });
+            AmapVectorDownloadResult supplemental = Download(extra);
+            if (!supplemental.success)
+            {
+                result.success = false;
+                result.error = "补充下载行政地名失败：" + supplemental.error;
+                return result;
+            }
+            // 低层级瓦片覆盖范围很大，只保留下载范围内的地名。
+            if (!ApplyGisSpatialFilter(supplemental.decodedData, boundedRange, result.error,
+                                       options.cancellationRequested))
+            {
+                result.success = false;
+                return result;
+            }
+            result.cachedPacketCount += supplemental.cachedPacketCount;
+            result.downloadedPacketCount += supplemental.downloadedPacketCount;
+            result.cachedTaskCount += supplemental.cachedTaskCount;
+            result.downloadedTaskCount += supplemental.downloadedTaskCount;
+            result.decodedData.features.insert(
+                result.decodedData.features.end(),
+                std::make_move_iterator(supplemental.decodedData.features.begin()),
+                std::make_move_iterator(supplemental.decodedData.features.end()));
+        }
+    }
+
+    // 选中的行政地名不受原始样式的显示层级限制，任意导出层级都绘制。
+    for (AmapVectorFeature& feature : result.decodedData.features)
+    {
+        if (plans.contains(feature.GetDataSource()) && ClassifyAdministrativeLabel(feature))
+        {
+            feature.minZoom = 0;
+            feature.maxZoom = 0;
+        }
+    }
+    result.featureCount = static_cast<uint32_t>(result.decodedData.features.size());
+    return result;
+}
+
 DownTool::AmapVectorDownloadResult DownTool::AmapVectorDownloader::DownloadWithSources(
     const AmapVectorDownloadOptions& options, std::vector<AmapVectorTile> selectedTiles) const
 {
@@ -827,25 +1071,12 @@ DownTool::AmapVectorDownloadResult DownTool::AmapVectorDownloader::DownloadWithS
             result.decodedData.version.empty() ? baidu.decodedData.version :
                 " + " + baidu.decodedData.version;
     }
-    auto localRange = options.GetGisSpatialRange();
-    if (localRange.GetIncludedPolygons().empty())
+    GisSpatialRange localRange;
+    if (!options.GetShapefiles().empty() &&
+        !MakeBoundedSpatialRange(options, localRange, result.error))
     {
-        if (!options.polygonsWgs84.empty())
-        {
-            localRange.SetIncludedPolygons(options.polygonsWgs84);
-        }
-        else
-        {
-            const auto bounds = CalculateGeographicBounds(options.centerWgs84, options.radiusMeters);
-            if (!bounds)
-            {
-                result.error = "本地 SHP 导出范围无效。";
-                return result;
-            }
-            localRange.SetIncludedPolygons(
-                {{{bounds->west, bounds->south}, {bounds->east, bounds->south},
-                   {bounds->east, bounds->north}, {bounds->west, bounds->north}}});
-        }
+        result.error = "本地 SHP 导出范围无效。";
+        return result;
     }
     for (const auto& source : options.GetShapefiles())
     {

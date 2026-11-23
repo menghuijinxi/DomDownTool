@@ -25,6 +25,7 @@
 #include "AmapBuildingFbxExporter.h"
 #include "GCJ02GoogleDownBase.h"
 #ifdef _WIN32
+#include "map/LineLabel.h"
 #include "map/PointLabel.h"
 #include "include/core/SkCanvas.h"
 #endif
@@ -442,6 +443,38 @@ namespace
         return buildingData;
     }
 
+#ifdef _WIN32
+    // 有名称或路牌号的线要素按每段几何生成一个沿线名称候选；图源关闭了“显示名称”的跳过。
+    void AppendLineLabelCandidates(const AmapVectorFeature& feature,
+                                   const ProjectedFeature& projectedFeature,
+                                   const AmapVectorRenderOptions& options, float scale,
+                                   std::vector<DownTool::LineLabelCandidate>& candidates)
+    {
+        if (feature.geometryType != AmapVectorGeometryType::LineString ||
+            projectedFeature.color.alpha == 0 ||
+            options.GetHiddenLineLabels().contains(
+                {feature.GetDataSource(), projectedFeature.category}))
+        {
+            return;
+        }
+        const auto label = DownTool::LineLabel::Create(feature, projectedFeature.category, scale);
+        if (!label)
+        {
+            return;
+        }
+        for (const auto& part : projectedFeature.geometryParts)
+        {
+            DownTool::LineLabelCandidate candidate{label, {}};
+            candidate.path.reserve(part.size());
+            for (const auto& point : part)
+            {
+                candidate.path.push_back({point.x, point.y});
+            }
+            candidates.push_back(std::move(candidate));
+        }
+    }
+#endif
+
     bool BuildProjectedFeature(
         const AmapVectorFeature& feature,
         const AmapVectorRenderOptions& options,
@@ -645,6 +678,22 @@ DownTool::AmapVectorRenderCategory DownTool::ClassifyAmapVectorFeature(
     return AmapVectorRenderCategory::Other;
 }
 
+bool DownTool::HasLineLabels(AmapVectorRenderCategory category)
+{
+    switch (category)
+    {
+    case AmapVectorRenderCategory::Road:
+    case AmapVectorRenderCategory::Highway:
+    case AmapVectorRenderCategory::Subway:
+    case AmapVectorRenderCategory::Water:
+    case AmapVectorRenderCategory::Other:
+    case AmapVectorRenderCategory::All:
+        return true;
+    default:
+        return false;
+    }
+}
+
 bool DownTool::IsAmapVectorBuildingWithHeight(const AmapVectorFeature& feature)
 {
     return feature.geometryType == AmapVectorGeometryType::Polygon &&
@@ -775,10 +824,41 @@ DownTool::AmapVectorPngRenderResult DownTool::AmapVectorPngDownloader::Render(
         return result;
     }
 
+    const double sourcePixels = std::max(
+        static_cast<double>(GetMaxTile().X - GetMinTile().X + 1),
+        static_cast<double>(GetMaxTile().Y - GetMinTile().Y + 1)) * renderOptions.tileSize;
+    // 只输出合并大图时，超过最大边的部分会整体缩小。线宽、点、文字和图标先按缩小倍数放大，
+    // 缩小后在大图里仍是标称像素；否则 17、18 级大图中的字和细线会缩到一像素以下。
+    double pixelScale = 1.;
+    if (GetPostProcessMergedImageEnabled() && !GetPostProcessEnabled() &&
+        !GetPostProcessFbxEnabled() && GetPostProcessMergedImageResolution() > 0)
+    {
+        pixelScale = std::max(1., sourcePixels / GetPostProcessMergedImageResolution());
+    }
+    // 以预览窗口宽度为基准：整张输出缩放到这个宽度时，地名应与预览中一样大。
+    constexpr double kAdministrativeLabelViewportPixels = 2048.;
+    double imageLabelScale = 1.;
+    if (renderOptions.GetFitAdministrativeLabelsToImage())
+    {
+        imageLabelScale =
+            std::max(1., sourcePixels / pixelScale / kAdministrativeLabelViewportPixels);
+    }
+    const auto scaleWidth = [](int width, double scale)
+    {
+        return std::max(1, static_cast<int>(std::lround(width * scale)));
+    };
+    const double lineScale = std::clamp(renderOptions.GetLineScale(), 0.1, 64.) * pixelScale;
+    AmapVectorRenderOptions scaledOptions = renderOptions;
+    scaledOptions.roadLineWidth = scaleWidth(renderOptions.roadLineWidth, lineScale);
+    scaledOptions.lineWidth = scaleWidth(renderOptions.lineWidth, lineScale);
+    scaledOptions.transitLineWidth = scaleWidth(renderOptions.transitLineWidth, lineScale);
+    scaledOptions.pointRadius = scaleWidth(renderOptions.pointRadius, pixelScale);
+
     std::vector<ProjectedFeature> projectedFeatures;
     projectedFeatures.reserve(decodedData.features.size());
 #ifdef _WIN32
     std::vector<PositionedPointLabel> labelCandidates;
+    std::vector<LineLabelCandidate> lineLabelCandidates;
 #endif
     for (const AmapVectorFeature& feature : decodedData.features)
     {
@@ -790,15 +870,19 @@ DownTool::AmapVectorPngRenderResult DownTool::AmapVectorPngDownloader::Render(
         if (!IsFeatureVisibleAtZoom(
             feature,
             vectorOptions.zoom,
-            renderOptions.ignoreFeatureZoomRange))
+            scaledOptions.ignoreFeatureZoomRange))
         {
             continue;
         }
         ProjectedFeature projectedFeature;
-        if (BuildProjectedFeature(feature, renderOptions, *this, projectedFeature))
+        if (BuildProjectedFeature(feature, scaledOptions, *this, projectedFeature))
         {
 #ifdef _WIN32
-            if (const auto label = PointLabel::Create(feature))
+            const auto scale = scaledOptions.GetAdministrativeLabelScales().find(feature.GetDataSource());
+            const float administrativeScale = static_cast<float>(imageLabelScale *
+                (scale == scaledOptions.GetAdministrativeLabelScales().end() ? 1. : scale->second));
+            if (const auto label = PointLabel::Create(
+                    feature, static_cast<float>(pixelScale), administrativeScale))
             {
                 if (projectedFeature.color.alpha != 0)
                 {
@@ -812,7 +896,13 @@ DownTool::AmapVectorPngRenderResult DownTool::AmapVectorPngDownloader::Render(
                 }
                 continue;
             }
+            AppendLineLabelCandidates(feature, projectedFeature, scaledOptions,
+                                      static_cast<float>(pixelScale), lineLabelCandidates);
 #endif
+            if (feature.IsLabelOnly())
+            {
+                continue;
+            }
             projectedFeatures.push_back(std::move(projectedFeature));
         }
     }
@@ -853,8 +943,20 @@ DownTool::AmapVectorPngRenderResult DownTool::AmapVectorPngDownloader::Render(
     {
         labelBounds.push_back(label.GetBounds());
     }
+    // 道路、铁路名称在地名之后排，避开已经占位的地名和 POI。
+    const auto lineLabels =
+        PlaceLineLabels(std::move(lineLabelCandidates), labelBounds, isCancellationRequested);
+    std::vector<GisSpatialBounds> lineLabelBounds;
+    lineLabelBounds.reserve(lineLabels.size());
+    for (const auto& label : lineLabels)
+    {
+        lineLabelBounds.push_back(label.GetBounds());
+    }
     GisSpatialIndex labelIndex;
-    if (!labelIndex.Build(std::move(labelBounds), isCancellationRequested))
+    GisSpatialIndex lineLabelIndex;
+    if (isCancellationRequested() ||
+        !labelIndex.Build(std::move(labelBounds), isCancellationRequested) ||
+        !lineLabelIndex.Build(std::move(lineLabelBounds), isCancellationRequested))
     {
         result.error = "高德 GIS PNG 渲染已取消。";
         return result;
@@ -874,19 +976,19 @@ DownTool::AmapVectorPngRenderResult DownTool::AmapVectorPngDownloader::Render(
         }
         const ProjectedFeature& feature = projectedFeatures[featureIndex];
         const int margin = feature.source->geometryType == AmapVectorGeometryType::Point ?
-            renderOptions.pointRadius :
+            scaledOptions.pointRadius :
             (feature.source->geometryType == AmapVectorGeometryType::LineString ?
                 static_cast<int>(std::ceil(GetLineWidth(
                     feature,
-                    renderOptions))) : 0);
+                    scaledOptions))) : 0);
         const int64_t featureMinimumTileX = static_cast<int64_t>(std::floor(
-            (feature.minimumX - margin) / renderOptions.tileSize));
+            (feature.minimumX - margin) / scaledOptions.tileSize));
         const int64_t featureMaximumTileX = static_cast<int64_t>(std::floor(
-            (feature.maximumX + margin) / renderOptions.tileSize));
+            (feature.maximumX + margin) / scaledOptions.tileSize));
         const int64_t featureMinimumTileY = static_cast<int64_t>(std::floor(
-            (feature.minimumY - margin) / renderOptions.tileSize));
+            (feature.minimumY - margin) / scaledOptions.tileSize));
         const int64_t featureMaximumTileY = static_cast<int64_t>(std::floor(
-            (feature.maximumY + margin) / renderOptions.tileSize));
+            (feature.maximumY + margin) / scaledOptions.tileSize));
         const int32_t clampedMinimumX = static_cast<int32_t>(std::max<int64_t>(
             minimumTileX, featureMinimumTileX));
         const int32_t clampedMaximumX = static_cast<int32_t>(std::min<int64_t>(
@@ -934,11 +1036,11 @@ DownTool::AmapVectorPngRenderResult DownTool::AmapVectorPngDownloader::Render(
         std::lock_guard<std::mutex> lock(progressMutex);
         ++completedTileCount;
         failedTileCount += failed ? 1 : 0;
-        if (renderOptions.progressCallback)
+        if (scaledOptions.progressCallback)
         {
             try
             {
-                renderOptions.progressCallback({
+                scaledOptions.progressCallback({
                     completedTileCount,
                     targetTiles.size(),
                     failedTileCount });
@@ -955,11 +1057,11 @@ DownTool::AmapVectorPngRenderResult DownTool::AmapVectorPngDownloader::Render(
         }
     };
 
-    if (renderOptions.progressCallback)
+    if (scaledOptions.progressCallback)
     {
         try
         {
-            renderOptions.progressCallback({ 0, targetTiles.size(), 0 });
+            scaledOptions.progressCallback({ 0, targetTiles.size(), 0 });
         }
         catch (const std::exception& exception)
         {
@@ -979,7 +1081,7 @@ DownTool::AmapVectorPngRenderResult DownTool::AmapVectorPngDownloader::Render(
     const std::map<std::pair<int32_t, int32_t>, std::vector<size_t>>&
         indexedTileFeatures = tileFeatureIndexes;
     const size_t workerCount =
-        GetRenderWorkerCount(renderOptions.maxConcurrency, targetTiles.size());
+        GetRenderWorkerCount(scaledOptions.maxConcurrency, targetTiles.size());
     std::vector<std::thread> workers;
     workers.reserve(workerCount);
     try
@@ -990,8 +1092,8 @@ DownTool::AmapVectorPngRenderResult DownTool::AmapVectorPngDownloader::Render(
                 [&]()
                 {
                     while (!cancellationRequested.load(std::memory_order_relaxed) &&
-                           (!renderOptions.cancellationRequested ||
-                            !renderOptions.cancellationRequested()))
+                           (!scaledOptions.cancellationRequested ||
+                            !scaledOptions.cancellationRequested()))
                     {
                         const size_t tileIndex =
                             nextTileIndex.fetch_add(1, std::memory_order_relaxed);
@@ -1003,7 +1105,7 @@ DownTool::AmapVectorPngRenderResult DownTool::AmapVectorPngDownloader::Render(
                         const Tile& tile = targetTiles[tileIndex];
                         const std::filesystem::path tilePath = GetTileFilePath(tile);
                         const uint32_t renderTileSize =
-                            renderOptions.tileSize * kRenderScale;
+                            scaledOptions.tileSize * kRenderScale;
                         cv::Mat renderImage(
                             static_cast<int>(renderTileSize),
                             static_cast<int>(renderTileSize),
@@ -1022,24 +1124,32 @@ DownTool::AmapVectorPngRenderResult DownTool::AmapVectorPngDownloader::Render(
                                 DrawFeature(
                                     projectedFeatures[featureIndex],
                                     tile,
-                                    renderOptions.tileSize,
+                                    scaledOptions.tileSize,
                                     kRenderScale,
-                                    renderOptions,
+                                    scaledOptions,
                                     renderImage);
                             }
                         }
 
 #ifdef _WIN32
-                        const double originX = static_cast<double>(tile.X) * renderOptions.tileSize;
-                        const double originY = static_cast<double>(tile.Y) * renderOptions.tileSize;
+                        const double originX = static_cast<double>(tile.X) * scaledOptions.tileSize;
+                        const double originY = static_cast<double>(tile.Y) * scaledOptions.tileSize;
+                        const GisSpatialBounds tileBounds(originX, originY,
+                                                          originX + scaledOptions.tileSize,
+                                                          originY + scaledOptions.tileSize);
                         std::vector<size_t> visibleLabels;
-                        labelIndex.Query({originX, originY, originX + renderOptions.tileSize,
-                                          originY + renderOptions.tileSize}, visibleLabels);
-                        if (!visibleLabels.empty())
+                        std::vector<size_t> visibleLineLabels;
+                        labelIndex.Query(tileBounds, visibleLabels);
+                        lineLabelIndex.Query(tileBounds, visibleLineLabels);
+                        if (!visibleLabels.empty() || !visibleLineLabels.empty())
                         {
                             auto canvas = SkCanvas::MakeRasterDirectN32(renderImage.cols, renderImage.rows,
                                 renderImage.ptr<SkPMColor>(), renderImage.step);
                             canvas->scale(kRenderScale, kRenderScale);
+                            for (const auto lineLabelIndexInTile : visibleLineLabels)
+                            {
+                                lineLabels[lineLabelIndexInTile].Draw(*canvas, originX, originY);
+                            }
                             for (const auto labelIndexInTile : visibleLabels)
                             {
                                 labels[labelIndexInTile].Draw(*canvas, originX, originY);
@@ -1049,7 +1159,7 @@ DownTool::AmapVectorPngRenderResult DownTool::AmapVectorPngDownloader::Render(
                         cv::Mat image;
                         DownsampleRenderImage(
                             renderImage,
-                            renderOptions.tileSize,
+                            scaledOptions.tileSize,
                             image);
 
                         std::string tileError;
@@ -1081,7 +1191,7 @@ DownTool::AmapVectorPngRenderResult DownTool::AmapVectorPngDownloader::Render(
     }
 
     result.renderedTileCount = renderedTileCount.load(std::memory_order_relaxed);
-    if (renderOptions.cancellationRequested && renderOptions.cancellationRequested())
+    if (scaledOptions.cancellationRequested && scaledOptions.cancellationRequested())
     {
         result.error = "高德 GIS PNG 渲染已取消。";
         return result;
@@ -1099,35 +1209,35 @@ DownTool::AmapVectorPngRenderResult DownTool::AmapVectorPngDownloader::Render(
         RunPostProcess();
     }
 
-    if (GetPostProcessFbxEnabled() && renderOptions.exportBuildingsToFbx)
+    if (GetPostProcessFbxEnabled() && scaledOptions.exportBuildingsToFbx)
     {
         const AmapVectorDecodedData buildingData = SelectBuildingFeaturesForFbx(
             decodedData,
             vectorOptions.zoom,
-            renderOptions);
+            scaledOptions);
         if (!buildingData.features.empty())
         {
             AmapBuildingFbxExportOptions buildingFbxOptions;
             buildingFbxOptions.outputPath = GetFbxRootPath() / "buildings.fbx";
             buildingFbxOptions.centerWgs84 = vectorOptions.centerWgs84;
             buildingFbxOptions.shape = GetFbxShape();
-            buildingFbxOptions.wallTexturePath = renderOptions.buildingWallTexturePath;
-            buildingFbxOptions.roofTexturePath = renderOptions.buildingRoofTexturePath;
-            buildingFbxOptions.wallTextureMode = renderOptions.buildingFbxWallTextureMode;
-            buildingFbxOptions.roofTextureMode = renderOptions.buildingFbxRoofTextureMode;
+            buildingFbxOptions.wallTexturePath = scaledOptions.buildingWallTexturePath;
+            buildingFbxOptions.roofTexturePath = scaledOptions.buildingRoofTexturePath;
+            buildingFbxOptions.wallTextureMode = scaledOptions.buildingFbxWallTextureMode;
+            buildingFbxOptions.roofTextureMode = scaledOptions.buildingFbxRoofTextureMode;
             buildingFbxOptions.atlasImageFormat =
-                renderOptions.buildingFbxAtlasImageFormat;
+                scaledOptions.buildingFbxAtlasImageFormat;
             buildingFbxOptions.satelliteRoofTextures =
-                renderOptions.buildingFbxSatelliteRoofTextures;
+                scaledOptions.buildingFbxSatelliteRoofTextures;
             buildingFbxOptions.layerHeightCentimeters =
-                renderOptions.buildingLayerHeightCentimeters;
-            buildingFbxOptions.SetChunkSizeMeters(renderOptions.GetBuildingChunkSizeMeters());
-            buildingFbxOptions.textureUnitLayer = renderOptions.buildingTextureUnitLayer;
+                scaledOptions.buildingLayerHeightCentimeters;
+            buildingFbxOptions.SetChunkSizeMeters(scaledOptions.GetBuildingChunkSizeMeters());
+            buildingFbxOptions.textureUnitLayer = scaledOptions.buildingTextureUnitLayer;
             buildingFbxOptions.textureUnitPixelSize =
-                renderOptions.buildingTextureUnitPixelSize;
+                scaledOptions.buildingTextureUnitPixelSize;
             buildingFbxOptions.maxWallMaterialsPerBucket =
-                renderOptions.buildingMaxWallMaterialsPerBucket;
-            buildingFbxOptions.randomSeed = renderOptions.buildingTextureRandomSeed;
+                scaledOptions.buildingMaxWallMaterialsPerBucket;
+            buildingFbxOptions.randomSeed = scaledOptions.buildingTextureRandomSeed;
             buildingFbxOptions.terrainHeightEnabled = GetFbxTerrainHeightEnabled();
             buildingFbxOptions.elevationReferenceMeters = GetFbxElevationReferenceMeters();
             buildingFbxOptions.elevationSampler = GetFbxElevationSampler();
@@ -1152,16 +1262,40 @@ DownTool::AmapVectorPngRenderResult DownTool::AmapVectorPngDownloader::Render(
     return result;
 }
 
+DownTool::AmapVectorDownloadOptions DownTool::AmapVectorPngDownloader::CoverOutputTiles(
+    const AmapVectorDownloadOptions& options)
+{
+    GoogleDownBase outputGrid;
+    outputGrid.SetCenterLonLat(options.centerWgs84);
+    outputGrid.SetRadius(options.radiusMeters);
+    outputGrid.SetDownloadPolygonsWgs84(options.polygonsWgs84);
+    outputGrid.SetZoom(options.zoom);
+    outputGrid.CalculateDownRange();
+    const Tile& minimumTile = outputGrid.GetMinTile();
+    const Tile& maximumTile = outputGrid.GetMaxTile();
+    const LonLat northWest = GoogleDownBase::TileToLonLat(minimumTile);
+    const LonLat southEast =
+        GoogleDownBase::TileToLonLat({maximumTile.X + 1, maximumTile.Y + 1, maximumTile.Zoom});
+    AmapVectorDownloadOptions covered = options;
+    covered.polygonsWgs84 = {{{northWest.lon, southEast.lat},
+                              {southEast.lon, southEast.lat},
+                              {southEast.lon, northWest.lat},
+                              {northWest.lon, northWest.lat}}};
+    return covered;
+}
+
 DownTool::AmapVectorPngDownloadResult DownTool::AmapVectorPngDownloader::DownloadPngTiles(
     const AmapVectorPngDownloadOptions& options)
 {
     AmapVectorPngDownloadResult result;
     std::vector<AmapVectorTile> sourceTiles;
+    AmapVectorDownloadOptions dataOptions;
     try
     {
-        if (options.vectorDownload.GetIncludeAmapSource())
+        dataOptions = CoverOutputTiles(options.vectorDownload);
+        if (dataOptions.GetIncludeAmapSource())
         {
-            sourceTiles = SelectSourceTilesForPngOutput(options.vectorDownload);
+            sourceTiles = SelectSourceTilesForPngOutput(dataOptions);
         }
     }
     catch (const std::exception& exception)
@@ -1172,7 +1306,7 @@ DownTool::AmapVectorPngDownloadResult DownTool::AmapVectorPngDownloader::Downloa
 
     AmapVectorDownloader vectorDownloader;
     result.vectorDownload = vectorDownloader.DownloadTiles(
-        options.vectorDownload,
+        dataOptions,
         std::move(sourceTiles));
     if (!result.vectorDownload.success)
     {

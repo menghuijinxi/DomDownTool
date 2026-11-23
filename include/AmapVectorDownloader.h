@@ -4,10 +4,12 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <map>
 #include <string>
 #include <thread>
 #include <vector>
 
+#include "AdministrativeLabel.h"
 #include "AmapVectorDecoder.h"
 #include "AmapVectorTileGrid.h"
 #include "DataType.h"
@@ -90,8 +92,19 @@ namespace DownTool
         void SetBaiduDataZoom(uint32_t value) { baiduDataZoom_ = value; }
         const std::filesystem::path& GetBaiduCachePath() const { return baiduCachePath_; }
         void SetBaiduCachePath(const std::filesystem::path& value) { baiduCachePath_ = value; }
+        // 非空时，所列图源的行政地名只保留对应等级；当前数据层级没有的等级会从其他层级
+        // 补充下载，并取消这些地名的显示层级限制，使其在任意导出层级都能绘制。
+        const std::map<VectorDataSource, AdministrativeLevels>& GetAdministrativeLabelLevels() const
+        {
+            return administrativeLabelLevels_;
+        }
+        void SetAdministrativeLabelLevels(const std::map<VectorDataSource, AdministrativeLevels>& value)
+        {
+            administrativeLabelLevels_ = value;
+        }
 
     protected:
+        std::map<VectorDataSource, AdministrativeLevels> administrativeLabelLevels_;
         bool includeBaiduSource_ = false;
         uint32_t baiduDataZoom_ = 19;
         std::filesystem::path baiduCachePath_ =
@@ -128,6 +141,9 @@ namespace DownTool
             const AmapVectorDownloadOptions& options,
             std::vector<AmapVectorTile> selectedTiles) const;
         AmapVectorDownloadResult DownloadWithSources(
+            const AmapVectorDownloadOptions& options,
+            std::vector<AmapVectorTile> selectedTiles) const;
+        AmapVectorDownloadResult DownloadWithAdministrativeLabels(
             const AmapVectorDownloadOptions& options,
             std::vector<AmapVectorTile> selectedTiles) const;
 

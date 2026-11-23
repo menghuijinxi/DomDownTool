@@ -4,66 +4,44 @@
 
 #include "include/core/SkCanvas.h"
 #include "include/core/SkFont.h"
-#include "include/core/SkFontMgr.h"
 #include "include/core/SkPaint.h"
-#include "include/ports/SkTypeface_win.h"
+
+#include "AdministrativeLabel.h"
+#include "LabelText.h"
 
 namespace DownTool
 {
 namespace
 {
-SkFont labelFont(float size)
+// 按行政等级区分字号；字号同时决定避让优先级，等级越高越先占位。
+float administrativeLabelSize(AdministrativeLevel level)
 {
-    static const auto face = [] {
-        const auto manager = SkFontMgr_New_DirectWrite();
-        return manager->matchFamilyStyle("Microsoft YaHei", SkFontStyle::Normal());
-    }();
-    SkFont font(face, size);
-    font.setSubpixel(true);
-    font.setEdging(SkFont::Edging::kAntiAlias);
-    return font;
+    switch (level)
+    {
+    case AdministrativeLevel::Province:
+        return 22.F;
+    case AdministrativeLevel::City:
+        return 20.F;
+    case AdministrativeLevel::County:
+        return 17.F;
+    case AdministrativeLevel::Village:
+        return 13.F;
+    default:
+        return 15.F;
+    }
 }
 
-std::string displayName(const AmapVectorFeature& feature)
-{
-    std::string name;
-    for (const auto& entry : feature.names)
-    {
-        if (entry.text.find_first_not_of(" \r\n\t") == std::string::npos)
-        {
-            continue;
-        }
-        if (entry.language.starts_with("zh"))
-        {
-            name = entry.text;
-            break;
-        }
-        if (name.empty())
-        {
-            name = entry.text;
-        }
-    }
-    // 百度样式文本用双反斜杠指定换行；地图标注在这里排为单行。
-    if (feature.GetDataSource() == VectorDataSource::Baidu)
-    {
-        for (auto pos = name.find("\\\\"); pos != name.npos; pos = name.find("\\\\", pos + 1))
-        {
-            name.replace(pos, 2, " ");
-        }
-    }
-    std::ranges::replace_if(
-        name, [](char ch) { return ch == '\r' || ch == '\n' || ch == '\t'; }, ' ');
-    return name;
-}
 } // namespace
 
-std::shared_ptr<const PointLabel> PointLabel::Create(const AmapVectorFeature& feature)
+std::shared_ptr<const PointLabel> PointLabel::Create(const AmapVectorFeature& feature,
+                                                     float scale,
+                                                     float administrativeScale)
 {
     if (feature.geometryType != AmapVectorGeometryType::Point)
     {
         return {};
     }
-    const std::string name = displayName(feature);
+    const std::string name = GetFeatureDisplayName(feature);
     const PointSymbol symbol = classifyPointSymbol(feature);
     const bool hasIcon = hasPointIcon(symbol);
     if (name.empty() && !hasIcon)
@@ -75,24 +53,37 @@ std::shared_ptr<const PointLabel> PointLabel::Create(const AmapVectorFeature& fe
     label->rank_ = feature.rank;
     label->categoryColor_ = GetDefaultAmapVectorRenderColor(ClassifyAmapVectorFeature(feature));
     label->size_ = symbol == PointSymbol::City ? 21.F : symbol == PointSymbol::District ? 16.F : 14.F;
-    const bool textOnly = symbol == PointSymbol::District || symbol == PointSymbol::Address;
+    const std::optional<AdministrativeLevel> administrativeLevel =
+        ClassifyAdministrativeLabel(feature);
+    const bool textOnly = (administrativeLevel && !name.empty()) ||
+        symbol == PointSymbol::District || symbol == PointSymbol::Address;
+    label->textOnly_ = textOnly;
     if (symbol == PointSymbol::Address)
     {
         label->size_ = 12.F;
     }
-    const SkFont font = labelFont(label->size_);
+    label->scale_ = scale;
+    label->size_ *= scale;
+    label->outlineWidth_ = 3.F * scale;
+    if (administrativeLevel && !name.empty())
+    {
+        // 描边随字号放大，避免大字在卫星图上失去轮廓。
+        label->size_ = administrativeLabelSize(*administrativeLevel) * scale * administrativeScale;
+        label->outlineWidth_ = 3.F * scale * administrativeScale;
+    }
+    const SkFont font = MakeLabelFont(label->size_);
     SkRect ink = SkRect::MakeEmpty();
     const float width = font.measureText(name.data(), name.size(), SkTextEncoding::kUTF8, &ink);
-    label->textX_ = textOnly ? -width / 2.F : hasIcon ? 13.F : 7.F;
+    label->textX_ = textOnly ? -width / 2.F : (hasIcon ? 13.F : 7.F) * scale;
     label->baseline_ = -ink.centerY();
     ink.offset(label->textX_, label->baseline_);
     label->bounds_ = ink;
     if (!textOnly)
     {
-        const float r = hasIcon ? 10.F : 4.F;
+        const float r = (hasIcon ? 10.F : 4.F) * scale;
         label->bounds_.join(SkRect::MakeLTRB(-r, -r, r, r));
     }
-    label->bounds_.outset(2.5F, 2.5F);
+    label->bounds_.outset(label->outlineWidth_ * 0.85F, label->outlineWidth_ * 0.85F);
     label->text_ = SkTextBlob::MakeFromString(name.c_str(), font);
     return label;
 }
@@ -108,26 +99,27 @@ void PointLabel::Draw(SkCanvas& canvas, float x, float y, AmapVectorColor color)
     paint.setAntiAlias(true);
     const auto setColor = [&](SkColor rgb) { paint.setColor(SkColorSetA(rgb, color.alpha)); };
     const SkColor marker = SkColorSetRGB(color.red, color.green, color.blue);
-    if (hasPointIcon(symbol_))
+    if (!textOnly_ && hasPointIcon(symbol_))
     {
         const bool usePalette = color.red == categoryColor_.red &&
             color.green == categoryColor_.green && color.blue == categoryColor_.blue;
         SkAutoCanvasRestore restore(&canvas, true);
         canvas.translate(x, y);
+        canvas.scale(scale_, scale_);
         drawPointIcon(canvas, symbol_, color, usePalette);
     }
-    else if (symbol_ == PointSymbol::Dot || symbol_ == PointSymbol::City)
+    else if (!textOnly_ && (symbol_ == PointSymbol::Dot || symbol_ == PointSymbol::City))
     {
         setColor(SK_ColorWHITE);
-        canvas.drawCircle(x, y, 3.8F, paint);
+        canvas.drawCircle(x, y, 3.8F * scale_, paint);
         setColor(marker);
-        canvas.drawCircle(x, y, 2.5F, paint);
+        canvas.drawCircle(x, y, 2.5F * scale_, paint);
     }
     if (text_)
     {
         setColor(SkColorSetRGB(35, 39, 43));
         paint.setStyle(SkPaint::kStroke_Style);
-        paint.setStrokeWidth(3.F);
+        paint.setStrokeWidth(outlineWidth_);
         paint.setStrokeJoin(SkPaint::kRound_Join);
         canvas.drawTextBlob(text_, x + textX_, y + baseline_, paint);
         setColor(SK_ColorWHITE);

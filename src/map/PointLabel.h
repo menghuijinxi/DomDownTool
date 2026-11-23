@@ -17,7 +17,11 @@ namespace DownTool
 class PointLabel
 {
   public:
-    static std::shared_ptr<const PointLabel> Create(const AmapVectorFeature& feature);
+    // scale 整体缩放图标、文字和描边（用于大图缩小前的补偿）；
+    // administrativeScale 再额外放大行政地名，普通 POI 不受影响。
+    static std::shared_ptr<const PointLabel> Create(const AmapVectorFeature& feature,
+                                                    float scale = 1.F,
+                                                    float administrativeScale = 1.F);
     GisSpatialBounds Bounds(double x, double y) const;
     void Draw(SkCanvas& canvas, float x, float y, AmapVectorColor color) const;
     auto Priority() const
@@ -28,6 +32,10 @@ class PointLabel
   private:
     PointSymbol symbol_ = PointSymbol::Dot;
     AmapVectorColor categoryColor_{};
+    // 行政地名和区县名称只画文字，不画图标或圆点。
+    bool textOnly_ = false;
+    float scale_ = 1.F;
+    float outlineWidth_ = 3.F;
     float size_ = 14.F;
     uint32_t rank_ = 0;
     sk_sp<SkTextBlob> text_;

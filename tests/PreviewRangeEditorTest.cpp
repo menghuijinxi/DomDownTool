@@ -34,10 +34,26 @@
 
 namespace
 {
+// 各场景共用测试目录；默认在创建控制器前删掉上次保存的预览状态，避免前一个场景的范围被恢复。
+bool g_keepPreviewSession = false;
+
+bool ClearPreviewSession()
+{
+    if (!g_keepPreviewSession)
+    {
+        std::error_code error;
+        std::filesystem::remove(DomDownToolPreview::DefaultPreviewSessionPath(), error);
+    }
+    return true;
+}
+
 class RangeController : public DomDownToolPreview::PreviewController
 {
   public:
     using PreviewController::PreviewController;
+    DomDownToolPreview::PreviewSessionState GetSession() const { return CaptureSessionState(); }
+    void ClearRegions() { rangeEditor_.SetRegions({}); }
+    void SaveSession() { PersistSessionState(true); }
     void OpenExportEditor(skui::Runtime& runtime) { BeginExportRangeEditing(runtime); }
     void LoadExport(skui::Runtime& runtime,
                     const DomDownToolPreview::ExportConfiguration& configuration)
@@ -61,6 +77,9 @@ class RangeController : public DomDownToolPreview::PreviewController
     {
         exportDownloadRegions_ = regions;
     }
+
+  private:
+    [[maybe_unused]] bool sessionCleared_ = ClearPreviewSession();
 };
 
 void WindowMessage(RangeController& controller, skui::win32::Win32EventAdapter& adapter,
@@ -2682,6 +2701,62 @@ bool TestTaskActions(HWND window, const std::filesystem::path& testRoot)
     }
     return true;
 }
+
+// 关闭前保存的地图位置、GIS 图层和框选范围，在新启动的控制器中恢复；之后的改动再次保存。
+bool TestPreviewSessionRestore(HWND window)
+{
+    using postprocess_test::Require;
+    DomDownToolPreview::PreviewSessionState saved;
+    saved.center = {106.765517, 40.117062};
+    saved.zoom = 11.;
+    saved.gisCategories = {DomDownToolPreview::GisOverlayCategory::Road};
+    saved.rangeMode = DomDownToolPreview::ExportRangeMode::CustomPolygon;
+    saved.kmlFileName = "session.kml";
+    saved.regions = DownTool::MakeDownloadRegions(
+        {{{106.0975, 40.3899}, {107.3708, 40.3899}, {107.3708, 39.8464}, {106.0975, 39.8464}}},
+        saved.kmlFileName);
+    const auto path = DomDownToolPreview::DefaultPreviewSessionPath();
+    if (!Require(DomDownToolPreview::SavePreviewSession(
+                     path, DomDownToolPreview::PreviewSessionToJson(saved)),
+                 "无法写入预览状态"))
+    {
+        return false;
+    }
+    skui::Runtime runtime;
+    if (!Require(runtime.loadDocument((std::filesystem::path(DOMDOWNTOOL_SOURCE_DIR) /
+                                       "resources/preview/index.html")
+                                          .string()),
+                 "预览状态测试文档加载失败"))
+    {
+        return false;
+    }
+    runtime.resize(1440, 900, 1.F);
+    g_keepPreviewSession = true;
+    RangeController controller;
+    g_keepPreviewSession = false;
+    controller.attachRuntime(runtime);
+    controller.handleWindowMessage(window, WM_NULL, 0, 0, runtime);
+    const DomDownToolPreview::PreviewSessionState restored = controller.GetSession();
+    if (!Require(std::abs(restored.center.lon - saved.center.lon) < 1e-9 &&
+                     std::abs(restored.center.lat - saved.center.lat) < 1e-9 &&
+                     std::abs(restored.zoom - saved.zoom) < 1e-9,
+                 "重启后没有恢复地图位置和层级") ||
+        !Require(restored.gisCategories == saved.gisCategories, "重启后没有恢复 GIS 图层") ||
+        !Require(restored.rangeMode == DomDownToolPreview::ExportRangeMode::CustomPolygon,
+                 "重启后没有恢复范围模式") ||
+        !Require(controller.GetRegions().size() == 1 &&
+                     controller.GetRegions().front().GetVertices().size() == 4,
+                 "重启后没有恢复框选范围"))
+    {
+        return false;
+    }
+    controller.ClearRegions();
+    controller.SaveSession();
+    const auto reloaded = DomDownToolPreview::LoadPreviewSession(path);
+    return Require(reloaded && reloaded->regions.empty() &&
+                       std::abs(reloaded->center.lon - saved.center.lon) < 1e-9,
+                   "关闭时没有保存最新的预览状态");
+}
 } // namespace
 
 int main(int argc, char** argv)
@@ -2713,7 +2788,7 @@ int main(int argc, char** argv)
         TestTaskFbxPreviewLoadsEveryTile(window, testRoot) &&
         TestElectronicMapSources(window, testRoot) && TestAddAllGisSources(window) &&
         TestTencentGis(window, testRoot) &&
-        TestBaiduGis(window, testRoot);
+        TestBaiduGis(window, testRoot) && TestPreviewSessionRestore(window);
     DestroyWindow(window);
     CoUninitialize();
     if (!passed)

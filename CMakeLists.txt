@@ -170,7 +170,8 @@ target_include_directories(DomDownToolCore PUBLIC
 target_link_libraries(DomDownToolCore PUBLIC ${DOMDOWNTOOL_LIBRARIES})
 if(WIN32)
   find_package(unofficial-skia CONFIG REQUIRED)
-  target_sources(DomDownToolCore PRIVATE src/map/PointLabel.cpp src/map/PointSymbol.cpp)
+  target_sources(DomDownToolCore PRIVATE src/map/LabelText.cpp src/map/LineLabel.cpp
+                 src/map/PointLabel.cpp src/map/PointSymbol.cpp)
   target_link_libraries(DomDownToolCore PRIVATE winhttp unofficial::skia::skia)
 endif()
 
@@ -242,6 +243,7 @@ if(DOMDOWNTOOL_BUILD_PREVIEW)
     ${CMAKE_CURRENT_SOURCE_DIR}/src/preview/MapRenderer.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/preview/PreviewController.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/preview/PreviewRangeEditor.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/preview/PreviewSession.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/preview/SearchTrace.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/preview/SkiaImageCodecs.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/preview/TianDiTuMultidateWebViewSession.cpp
@@ -461,6 +463,14 @@ add_domdown_test(GisSpatialFilterTest
     ${CMAKE_CURRENT_SOURCE_DIR}/tests/GisSpatialFilterTest.cpp)
 add_domdown_test(GisSpatialIndexTest
     ${CMAKE_CURRENT_SOURCE_DIR}/tests/GisSpatialIndexTest.cpp)
+add_domdown_test(AdministrativeLabelTest
+    ${CMAKE_CURRENT_SOURCE_DIR}/tests/AdministrativeLabelTest.cpp)
+add_domdown_test(GisMergedImageScaleTest
+    ${CMAKE_CURRENT_SOURCE_DIR}/tests/GisMergedImageScaleTest.cpp)
+if(WIN32)
+  add_domdown_test(LineLabelRenderTest
+      ${CMAKE_CURRENT_SOURCE_DIR}/tests/LineLabelRenderTest.cpp)
+endif()
 
 if(DOMDOWNTOOL_BUILD_PREVIEW)
   get_target_property(DOMDOWNTOOL_PREVIEW_TEST_SOURCES DomDownToolPreview SOURCES)
@@ -501,6 +511,18 @@ if(DOMDOWNTOOL_BUILD_PREVIEW)
     target_compile_options(TileDownloadQueueTest PRIVATE /EHsc /permissive-)
   endif()
   add_test(NAME TileDownloadQueueTest COMMAND TileDownloadQueueTest)
+
+  add_executable(PreviewSessionTest
+    ${CMAKE_CURRENT_SOURCE_DIR}/tests/PreviewSessionTest.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/preview/PreviewSession.cpp)
+  target_link_libraries(PreviewSessionTest PRIVATE DomDownToolCore)
+  target_compile_definitions(PreviewSessionTest PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+  set_property(TARGET PreviewSessionTest PROPERTY CXX_STANDARD 23)
+  set_property(TARGET PreviewSessionTest PROPERTY CXX_STANDARD_REQUIRED ON)
+  if(MSVC)
+    target_compile_options(PreviewSessionTest PRIVATE /EHsc /permissive-)
+  endif()
+  add_test(NAME PreviewSessionTest COMMAND PreviewSessionTest)
   add_test(NAME PreviewHttpsTileIntegrationTest COMMAND TileDownloadQueueTest --https-tiles)
 
   add_executable(GisOverlayRendererTest

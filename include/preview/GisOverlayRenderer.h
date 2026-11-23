@@ -22,6 +22,11 @@
 
 class SkCanvas;
 
+namespace DownTool
+{
+class PositionedLineLabel;
+} // namespace DownTool
+
 namespace DomDownToolPreview
 {
 class GisOverlayRendererTestAccess;
@@ -97,6 +102,10 @@ class GisOverlayRenderer
     struct MeshBuildRequest;
     struct MeshBuildResult;
 
+    // 在地名之后排道路、铁路名称，避开已排好的地名。
+    std::vector<DownTool::PositionedLineLabel> placeLineLabels(
+        const ViewportTransform& transform, const GisOverlayCategories& categories,
+        const std::map<GisOverlayCategory, DownTool::AmapVectorColor>& colors) const;
     void drawPointLabels(SkCanvas& canvas, const ViewportTransform& transform,
                          const GisOverlayCategories& categories,
                          const std::map<GisOverlayCategory, DownTool::AmapVectorColor>& colors);

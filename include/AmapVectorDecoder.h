@@ -76,12 +76,16 @@ namespace DownTool
         void SetHeightMeters(std::optional<double> value) { heightMeters_ = value; }
         const nlohmann::json& GetSourceProperties() const { return sourceProperties_; }
         void SetSourceProperties(const nlohmann::json& value) { sourceProperties_ = value; }
+        // 高德标注瓦片里的道路、铁路线只用来沿线排名称，与基础图层的线重复，不单独绘制线形。
+        bool IsLabelOnly() const { return labelOnly_; }
+        void SetLabelOnly(bool value) { labelOnly_ = value; }
 
     protected:
         VectorCoordinateSystem coordinateSystem_ = VectorCoordinateSystem::Gcj02;
         VectorDataSource dataSource_ = VectorDataSource::Amap;
         std::optional<double> heightMeters_;
         nlohmann::json sourceProperties_;
+        bool labelOnly_ = false;
     };
 
     [[nodiscard]] LonLat VectorCoordinateWgs84(

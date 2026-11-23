@@ -2073,6 +2073,11 @@ void DomDownToolPreview::PreviewController::attachRuntime(skui::Runtime& runtime
                 if (event.id == "export-zoom")
                 {
                     exportZoomValue_ = event.value;
+                    // 行政地名的默认等级随导出层级变化，刷新面板中的勾选状态。
+                    if (HasAdministrativeNameSource(exportContentGroups_))
+                    {
+                        RenderExportComposer(runtime);
+                    }
                     return;
                 }
                 if (event.id == "export-output")
@@ -3067,7 +3072,87 @@ void DomDownToolPreview::PreviewController::attachRuntime(skui::Runtime& runtime
         }
         return false;
     });
+    RestoreSessionState(runtime);
     updateUi(runtime);
+}
+
+void DomDownToolPreview::PreviewController::RestoreSessionState(skui::Runtime& runtime)
+{
+    const std::optional<PreviewSessionState> state =
+        LoadPreviewSession(DefaultPreviewSessionPath());
+    if (state)
+    {
+        if (!state->mapSourceId.empty() && renderer_.selectSource(state->mapSourceId) &&
+            state->mapSourceId == "arcgis.wayback" && !waybackCatalogRequested_)
+        {
+            RefreshWaybackCatalog(runtime);
+        }
+        renderer_.SetGisSource(state->gisSource);
+        for (const auto& [category, color] : state->gisColors)
+        {
+            renderer_.SetGisOverlayColor(category, color);
+        }
+        renderer_.SetGisOverlayCategories(state->gisCategories);
+        syncGisCheckboxes(runtime, state->gisCategories);
+        selectGisColorCategory(gisColorPaletteCategory_);
+        renderer_.setView(state->center, state->zoom);
+        previewRangeMode_ = state->rangeMode;
+        previewRadiusValue_ = state->radiusValue;
+        previewKmlFileName_ = state->kmlFileName;
+        rangeEditor_.SetRegions(state->regions);
+        runtime.setValueById("export-radius", previewRadiusValue_);
+    }
+    // 恢复完成前不保存，避免启动过程中的同步把默认状态写回文件。
+    sessionRestored_ = true;
+    if (state)
+    {
+        SyncRangeEditor(runtime);
+    }
+    lastSavedSession_ = PreviewSessionToJson(CaptureSessionState());
+}
+
+DomDownToolPreview::PreviewSessionState
+DomDownToolPreview::PreviewController::CaptureSessionState() const
+{
+    PreviewSessionState state;
+    // 正在为导出编辑范围时，预览自己的范围和视图暂存在备份里。
+    state.center = editingExportRange_ ? rangePreviewCenterBackup_ : renderer_.center();
+    state.zoom = editingExportRange_ ? rangePreviewZoomBackup_ : renderer_.zoom();
+    state.mapSourceId = renderer_.activeSource().id;
+    state.gisSource = renderer_.GetGisSource();
+    state.gisCategories = renderer_.GetGisOverlayCategories();
+    for (const GisOverlayCategory category : allGisCategories())
+    {
+        state.gisColors[category] = renderer_.GetGisOverlayColor(category);
+    }
+    state.rangeMode = editingExportRange_ ? rangePreviewModeBackup_ : previewRangeMode_;
+    state.radiusValue = editingExportRange_ ? rangePreviewRadiusBackup_ : previewRadiusValue_;
+    state.kmlFileName = editingExportRange_ ? rangePreviewKmlBackup_ : previewKmlFileName_;
+    state.regions = editingExportRange_ ? rangePreviewBackup_ : rangeEditor_.GetRegions();
+    return state;
+}
+
+void DomDownToolPreview::PreviewController::PersistSessionState(bool force)
+{
+    if (!sessionRestored_)
+    {
+        return;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (!force && now - lastSessionSaveTime_ < std::chrono::seconds(1))
+    {
+        return;
+    }
+    const std::string json = PreviewSessionToJson(CaptureSessionState());
+    if (json == lastSavedSession_)
+    {
+        return;
+    }
+    if (SavePreviewSession(DefaultPreviewSessionPath(), json))
+    {
+        lastSavedSession_ = json;
+        lastSessionSaveTime_ = now;
+    }
 }
 
 void DomDownToolPreview::PreviewController::resizeRuntime(skui::Runtime& runtime)
@@ -3151,6 +3236,10 @@ bool DomDownToolPreview::PreviewController::handleWindowMessage(HWND window, UIN
     if (destroyingWindow)
     {
         restoreFbxInputMethod();
+    }
+    if (message == WM_DESTROY || (message == WM_ENDSESSION && wParam != FALSE))
+    {
+        PersistSessionState(true);
     }
     if (message == WM_DESTROY)
     {

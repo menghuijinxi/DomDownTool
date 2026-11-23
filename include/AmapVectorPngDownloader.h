@@ -53,6 +53,10 @@ namespace DownTool
 
     [[nodiscard]] bool IsAmapVectorBuildingWithHeight(const AmapVectorFeature& feature);
 
+    // 这些类别的线要素有名称时沿线排字：道路、高速、地铁、河流，以及归在“其他”里的铁路。
+    // 高德的这些名称只在标注图层里，图片输出选了这些类别就需要下载标注图层。
+    [[nodiscard]] bool HasLineLabels(AmapVectorRenderCategory category);
+
     [[nodiscard]] AmapVectorColor GetDefaultAmapVectorRenderColor(
         AmapVectorRenderCategory category);
 
@@ -105,11 +109,42 @@ namespace DownTool
         uint32_t buildingMaxWallMaterialsPerBucket = 1;
         uint32_t buildingTextureRandomSeed = 0;
 
+        // 各图源行政地名的字号倍数；未列出的图源按 1 倍绘制。
+        const std::map<VectorDataSource, double>& GetAdministrativeLabelScales() const
+        {
+            return administrativeLabelScales_;
+        }
+        void SetAdministrativeLabelScales(const std::map<VectorDataSource, double>& value)
+        {
+            administrativeLabelScales_ = value;
+        }
+        // 所有 GIS 线（道路、高速、边界、地铁等）的线宽倍数。
+        double GetLineScale() const { return lineScale_; }
+        void SetLineScale(double value) { lineScale_ = value; }
+        // 开启后，行政地名按输出范围的像素尺寸放大，整张大图缩放到屏幕大小时地名仍和预览一样清楚。
+        // 只适合合并大图；XYZ 瓦片按层级逐级查看，应保持原大小。
+        bool GetFitAdministrativeLabelsToImage() const { return fitAdministrativeLabelsToImage_; }
+        void SetFitAdministrativeLabelsToImage(bool value) { fitAdministrativeLabelsToImage_ = value; }
         double GetBuildingChunkSizeMeters() const { return buildingChunkSizeMeters_; }
         void SetBuildingChunkSizeMeters(double value) { buildingChunkSizeMeters_ = value; }
+        // 不画沿线名称的“图源 + 类别”。默认为空，所有道路、铁路、河流名称都画。
+        const std::set<std::pair<VectorDataSource, AmapVectorRenderCategory>>&
+            GetHiddenLineLabels() const
+        {
+            return hiddenLineLabels_;
+        }
+        void SetHiddenLineLabels(
+            const std::set<std::pair<VectorDataSource, AmapVectorRenderCategory>>& value)
+        {
+            hiddenLineLabels_ = value;
+        }
 
     protected:
         double buildingChunkSizeMeters_ = 2200.;
+        std::set<std::pair<VectorDataSource, AmapVectorRenderCategory>> hiddenLineLabels_;
+        std::map<VectorDataSource, double> administrativeLabelScales_;
+        bool fitAdministrativeLabelsToImage_ = false;
+        double lineScale_ = 1.;
     };
 
     struct AmapVectorPngDownloadOptions
@@ -145,5 +180,11 @@ namespace DownTool
 
         AmapVectorPngDownloadResult DownloadPngTiles(
             const AmapVectorPngDownloadOptions& options);
+
+        // 输出瓦片按范围外接矩形对齐到瓦片边界，会超出多边形和圆一截；卫星图同样保留这些完整瓦片。
+        // 返回的下载选项把取数范围换成输出瓦片的外接矩形，三家图源都在这片区域内取数据，
+        // 避免多边形边缘与瓦片边缘之间缺一条路网。渲染仍使用原始范围选择输出瓦片。
+        [[nodiscard]] static AmapVectorDownloadOptions CoverOutputTiles(
+            const AmapVectorDownloadOptions& options);
     };
 }

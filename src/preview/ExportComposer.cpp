@@ -78,6 +78,7 @@ constexpr GisCatalogItem kGisCatalog[] = {
     {"gis.subway", "地铁", DownTool::AmapVectorRenderCategory::Subway,
      GisOverlayCategory::Subway},
     {"gis.other", "其他", DownTool::AmapVectorRenderCategory::Other, GisOverlayCategory::Other},
+    {"gis.admin", "行政地名", DownTool::AmapVectorRenderCategory::Point, GisOverlayCategory::Point},
     {"gis.tencent.road", "腾讯·道路", DownTool::AmapVectorRenderCategory::Road, GisOverlayCategory::Road},
     {"gis.tencent.building", "腾讯·建筑", DownTool::AmapVectorRenderCategory::Building,
      GisOverlayCategory::Building},
@@ -91,6 +92,8 @@ constexpr GisCatalogItem kGisCatalog[] = {
     {"gis.tencent.subway", "腾讯·地铁", DownTool::AmapVectorRenderCategory::Subway,
      GisOverlayCategory::Subway},
     {"gis.tencent.other", "腾讯·其他", DownTool::AmapVectorRenderCategory::Other, GisOverlayCategory::Other},
+    {"gis.tencent.admin", "腾讯·行政地名", DownTool::AmapVectorRenderCategory::Point,
+     GisOverlayCategory::Point},
     {"gis.baidu.road", "百度·道路", DownTool::AmapVectorRenderCategory::Road, GisOverlayCategory::Road},
     {"gis.baidu.building", "百度·建筑", DownTool::AmapVectorRenderCategory::Building,
      GisOverlayCategory::Building},
@@ -103,7 +106,9 @@ constexpr GisCatalogItem kGisCatalog[] = {
      GisOverlayCategory::Highway},
     {"gis.baidu.subway", "百度·地铁", DownTool::AmapVectorRenderCategory::Subway,
      GisOverlayCategory::Subway},
-    {"gis.baidu.other", "百度·其他", DownTool::AmapVectorRenderCategory::Other, GisOverlayCategory::Other}};
+    {"gis.baidu.other", "百度·其他", DownTool::AmapVectorRenderCategory::Other, GisOverlayCategory::Other},
+    {"gis.baidu.admin", "百度·行政地名", DownTool::AmapVectorRenderCategory::Point,
+     GisOverlayCategory::Point}};
 
 std::string EscapeHtml(std::string_view value)
 {
@@ -159,6 +164,12 @@ DownTool::VectorDataSource GisDataSource(const GisCatalogItem& item)
     return id.starts_with("gis.tencent.") ? DownTool::VectorDataSource::Tencent :
         id.starts_with("gis.baidu.") ? DownTool::VectorDataSource::Baidu :
         DownTool::VectorDataSource::Amap;
+}
+
+// “行政地名”与“点”同属点类别，但只在“添加图源”菜单里单独出现，不随“全部”或预览图层带入。
+bool IsAdministrativeNameItem(const GisCatalogItem& item)
+{
+    return std::string_view(item.id).ends_with("admin");
 }
 
 std::string GisSourceName(const GisCatalogItem& item)
@@ -429,6 +440,12 @@ bool ParseAction(std::string_view id, std::string& verb, std::string& first, std
     return !verb.empty();
 }
 
+// 导出层级输入无效时，行政地名的默认等级按 15 级给出。
+uint32_t ExportZoomForDefaults(std::string_view value)
+{
+    return ParseUnsigned(value).value_or(15);
+}
+
 void ConsiderSerial(std::string_view id, uint64_t& serial)
 {
     if (id.size() < 2 || (id.front() != 'g' && id.front() != 'c'))
@@ -645,6 +662,7 @@ void DomDownToolPreview::PreviewController::ResetExportComposer(
         for (const GisCatalogItem& item : kGisCatalog)
         {
             if (GisDataSource(item) == DownTool::VectorDataSource::Amap &&
+                !IsAdministrativeNameItem(item) &&
                 (allGis || configuration->gisCategories.contains(item.category)))
             {
                 gis.push_back(MakeGisSource(item, renderer_, exportGisColors_));
@@ -789,6 +807,7 @@ void DomDownToolPreview::PreviewController::ResetExportComposer(
             for (const GisCatalogItem& item : kGisCatalog)
             {
                 if (GisDataSource(item) == renderer_.GetGisSource() &&
+                    !IsAdministrativeNameItem(item) &&
                     (allSelected || selected.contains(item.preview)))
                 {
                     merged.sources.push_back(MakeGisSource(item, renderer_, exportGisColors_));
@@ -958,15 +977,61 @@ std::string YearOptions(
     return html;
 }
 
+// 复选框只触发 Change 事件，不需要 data-action；等级键拼在第二段参数里："索引-等级"。
+// “按层级自动”是普通按钮，必须带 data-action 才能收到点击。
+std::string AdministrativeLevelsHtml(
+    std::string_view componentId, size_t index, const ExportSourceEntry& source, uint32_t zoom)
+{
+    const DownTool::AdministrativeLevels levels = EffectiveAdministrativeLevels(source, zoom);
+    std::string html = "<div class=\"export-admin-levels\">";
+    if (source.GetAdministrativeLevels())
+    {
+        html += fmt::format(
+            "<span class=\"export-admin-levels-title\">行政地名等级（已手动选择）"
+            "<button id=\"export-act-reset-admin-levels__{}__{}\" class=\"export-link-button\" "
+            "type=\"button\" data-action=\"export-composer\">按层级自动</button></span>",
+            componentId, index);
+    }
+    else
+    {
+        html += fmt::format(
+            "<span class=\"export-admin-levels-title\">行政地名等级（按 Z{} 自动选择）</span>", zoom);
+    }
+    for (const DownTool::AdministrativeLevel level : DownTool::GetAllAdministrativeLevels())
+    {
+        html += fmt::format(
+            "<label class=\"export-admin-level\">"
+            "<input id=\"export-act-toggle-admin-level__{}__{}-{}\" type=\"checkbox\"{}>"
+            "<span>{}</span></label>",
+            componentId, index, DownTool::GetAdministrativeLevelKey(level),
+            levels.contains(level) ? " checked" : "",
+            DownTool::GetAdministrativeLevelName(level));
+    }
+    // 大图打开“地名按图片尺寸放大”时，倍数在自动放大基础上微调；其他情况直接按倍数绘制。
+    html += fmt::format(
+        "<label class=\"export-field-row export-admin-scale\"><span>字号倍数</span>"
+        "<input id=\"export-act-set-admin-scale__{}__{}\" type=\"number\" min=\"{}\" max=\"{}\" "
+        "step=\"0.5\" value=\"{}\"></label>",
+        componentId, index, DomDownToolPreview::kMinimumAdministrativeLabelScale,
+        DomDownToolPreview::kMaximumAdministrativeLabelScale,
+        source.GetAdministrativeLabelScale());
+    return html + "</div>";
+}
+
 std::string SourceBlockHtml(
     const ExportComponent& component, std::string_view openSourceMenu,
     const std::vector<DownTool::TianDiTuMultidateDown::TimelineInfo>& timelines,
     const std::vector<ExportSourceEntry>& importedSources,
     const std::map<std::filesystem::path, DownTool::ShapefileInfo>& importedInfo,
-    bool allowAdd)
+    bool allowAdd, uint32_t exportZoom)
 {
     std::string html = "<div class=\"export-source-list\">";
     const bool fixedBuilding = BuildingSourcesOnly(component.kind);
+    // 沿线名称只画在图片输出里（大图、XYZ、底板贴图、DOM GeoTIFF）。
+    const bool lineLabelOutput = component.kind == ExportComponentKind::MergedImage ||
+        component.kind == ExportComponentKind::StandardXyz ||
+        component.kind == ExportComponentKind::BasePlate ||
+        component.kind == ExportComponentKind::DomGeoTiff;
     for (size_t index = 0; index < component.sources.size(); ++index)
     {
         const ExportSourceEntry& source = component.sources[index];
@@ -993,15 +1058,30 @@ std::string SourceBlockHtml(
         const std::string rowStart = fixedBuilding
             ? "<div class=\"export-source-row is-fixed\">"
             : "<div class=\"export-source-row\">";
+        // 复选框只触发 Change 事件，不需要 data-action。
+        std::string lineLabels;
+        if (lineLabelOutput && DomDownToolPreview::HasLineLabelOption(source))
+        {
+            lineLabels = fmt::format(
+                "<label class=\"export-source-option\" title=\"沿线显示道路、铁路名称和路牌号\">"
+                "<input id=\"export-act-toggle-line-labels__{}__{}\" type=\"checkbox\"{}>"
+                "<span>显示名称</span></label>",
+                component.id, index, source.GetShowLineLabels() ? " checked" : "");
+        }
         html += fmt::format(
-            "{}{}<span class=\"export-source-name\">{}</span>{}{}</div>",
-            rowStart, color, EscapeHtml(source.name), year, remove);
+            "{}{}<span class=\"export-source-name\">{}</span>{}{}{}</div>",
+            rowStart, color, EscapeHtml(source.name), lineLabels, year, remove);
+        if (IsAdministrativeNameSource(source))
+        {
+            html += AdministrativeLevelsHtml(component.id, index, source, exportZoom);
+        }
         if (!source.GetShapefile().GetPath().empty())
         {
             std::string categories;
             for (const auto& item : kGisCatalog)
             {
-                if (GisDataSource(item) != DownTool::VectorDataSource::Amap)
+                if (GisDataSource(item) != DownTool::VectorDataSource::Amap ||
+                    IsAdministrativeNameItem(item))
                 {
                     continue;
                 }
@@ -1072,17 +1152,22 @@ std::string SourceBlockHtml(
     {
         for (const auto& provider : kGisProviders)
         {
-            bool showAll = !fixedBuilding;
+            // “全部”不含行政地名，只有还剩可添加的常规图层时才显示。
+            const bool canAddAll = !fixedBuilding &&
+                std::ranges::any_of(kGisCatalog, [&](const GisCatalogItem& item)
+                {
+                    return GisDataSource(item) == provider.provider &&
+                        !IsAdministrativeNameItem(item) && CanAddGis(component, item);
+                });
+            if (canAddAll)
+            {
+                appendOption(provider.allId, provider.allLabel);
+            }
             for (const GisCatalogItem& item : kGisCatalog)
             {
                 if (GisDataSource(item) != provider.provider || !CanAddGis(component, item))
                 {
                     continue;
-                }
-                if (showAll)
-                {
-                    appendOption(provider.allId, provider.allLabel);
-                    showAll = false;
                 }
                 appendOption(item.id, GisSourceName(item));
             }
@@ -1111,7 +1196,8 @@ std::string PanelBodyHtml(
     std::string_view openSourceMenu,
     const std::vector<DownTool::TianDiTuMultidateDown::TimelineInfo>& timelines,
     const std::vector<ExportSourceEntry>& importedSources,
-    const std::map<std::filesystem::path, DownTool::ShapefileInfo>& importedInfo)
+    const std::map<std::filesystem::path, DownTool::ShapefileInfo>& importedInfo,
+    uint32_t exportZoom)
 {
     std::string html;
     const bool building = component.kind == ExportComponentKind::BuildingModel;
@@ -1122,7 +1208,24 @@ std::string PanelBodyHtml(
     {
         html += "<div class=\"export-panel-section\"><span class=\"export-panel-label\">图源</span>";
         html += SourceBlockHtml(component, openSourceMenu, timelines,
-                                importedSources, importedInfo, true);
+                                importedSources, importedInfo, true, exportZoom);
+        const bool imageWithGis =
+            (component.kind == ExportComponentKind::MergedImage ||
+             component.kind == ExportComponentKind::StandardXyz ||
+             component.kind == ExportComponentKind::BasePlate) &&
+            std::ranges::any_of(component.sources, [](const ExportSourceEntry& source)
+            {
+                return source.kind == ExportSourceKind::Gis;
+            });
+        if (imageWithGis)
+        {
+            html += fmt::format(
+                "<label class=\"export-field-row\"><span>GIS 线宽倍数</span>"
+                "<input id=\"export-act-set-line-scale__{}\" type=\"number\" min=\"{}\" "
+                "max=\"{}\" step=\"0.25\" value=\"{}\"></label>",
+                component.id, DomDownToolPreview::kMinimumGisLineScale,
+                DomDownToolPreview::kMaximumGisLineScale, component.gisLineScale);
+        }
         html += "</div>";
     }
     if (cesium)
@@ -1203,6 +1306,16 @@ std::string PanelBodyHtml(
         if (jpgLosesAlpha)
         {
             html += "<p class=\"export-hint\">JPG 会丢失 GIS 透明通道。</p>";
+        }
+        if (std::ranges::any_of(component.sources, DomDownToolPreview::IsAdministrativeNameSource))
+        {
+            html += fmt::format(
+                "<label class=\"export-switch-row\"><span>地名按图片尺寸放大</span>"
+                "<input id=\"export-act-toggle-fit-admin__{}\" class=\"export-switch\" "
+                "type=\"checkbox\"{}></label>",
+                component.id, component.fitAdministrativeLabelsToImage ? " checked" : "");
+            html += "<p class=\"export-hint\">打开后整张大图缩放到屏幕大小时地名仍清楚；"
+                "在 Cesium、UE 中拉近查看时请关闭，否则地名会被放大。</p>";
         }
         html += "</div>";
     }
@@ -1474,7 +1587,7 @@ void DomDownToolPreview::PreviewController::RenderExportComposer(skui::Runtime& 
             "class=\"export-panel-scroll-content\">{}</div>",
             PanelBodyHtml(exportContentGroups_, *selected, exportSourceMenuComponentId_,
                           tianDiTuMultidateTimelines_, importedShapefileSources_,
-                          importedShapefileInfo_));
+                          importedShapefileInfo_, ExportZoomForDefaults(exportZoomValue_)));
     const std::string panelHtml = selected == nullptr
         ? "<aside id=\"export-param-panel\" class=\"export-param-panel\" style=\"display:none\"></aside>"
         : fmt::format(
@@ -1569,7 +1682,9 @@ bool DomDownToolPreview::PreviewController::HandleExportComposerEvent(
     };
     const bool checkboxVerb = verb == "toggle-group" || verb == "toggle-elevation" ||
                               verb == "toggle-fbx-per-tile" || verb == "toggle-follow-elevation" ||
-                              verb == "toggle-base-layers" || verb == "toggle-labels";
+                              verb == "toggle-base-layers" || verb == "toggle-labels" ||
+                              verb == "toggle-admin-level" || verb == "toggle-fit-admin" ||
+                              verb == "toggle-line-labels";
     if (checkboxVerb && !fromChange)
     {
         return true;
@@ -1577,7 +1692,8 @@ bool DomDownToolPreview::PreviewController::HandleExportComposerEvent(
     const bool textVerb = verb == "rename-group" || verb == "set-sample" || verb == "set-subdivision" ||
         verb == "set-wall-path" || verb == "set-roof-path" || verb == "set-layer-height" ||
         verb == "set-building-chunk-size" || verb == "set-wall-materials" ||
-        verb == "set-seed" || verb == "set-color";
+        verb == "set-seed" || verb == "set-color" || verb == "set-admin-scale" ||
+        verb == "set-line-scale";
     if (textVerb && fromClick)
     {
         return true;
@@ -1742,7 +1858,7 @@ bool DomDownToolPreview::PreviewController::HandleExportComposerEvent(
             {
                 for (const GisCatalogItem& item : kGisCatalog)
                 {
-                    if (GisDataSource(item) == provider->provider)
+                    if (GisDataSource(item) == provider->provider && !IsAdministrativeNameItem(item))
                     {
                         addGis(item);
                     }
@@ -2063,6 +2179,29 @@ bool DomDownToolPreview::PreviewController::HandleExportComposerEvent(
                 DownTool::AmapBuildingFbxAtlasImageFormat::Png;
         }
     }
+    else if (verb == "set-line-scale")
+    {
+        ExportComponent* component = findComponent(first);
+        const std::optional<double> scale = ParsePositive(value);
+        if (component != nullptr && scale)
+        {
+            component->gisLineScale =
+                std::clamp(*scale, kMinimumGisLineScale, kMaximumGisLineScale);
+        }
+        refresh = false;
+    }
+    else if (verb == "set-admin-scale")
+    {
+        ExportComponent* component = findComponent(first);
+        const std::optional<uint32_t> index = ParseUnsigned(second);
+        const std::optional<double> scale = ParsePositive(value);
+        if (component != nullptr && index && scale && *index < component->sources.size())
+        {
+            component->sources[*index].SetAdministrativeLabelScale(std::clamp(
+                *scale, kMinimumAdministrativeLabelScale, kMaximumAdministrativeLabelScale));
+        }
+        refresh = false;
+    }
     else if (verb == "set-layer-height")
     {
         if (ExportComponent* component = findComponent(first))
@@ -2114,6 +2253,13 @@ bool DomDownToolPreview::PreviewController::HandleExportComposerEvent(
             component->followBaseElevation = checked;
         }
     }
+    else if (verb == "toggle-fit-admin")
+    {
+        if (ExportComponent* component = findComponent(first))
+        {
+            component->fitAdministrativeLabelsToImage = checked;
+        }
+    }
     else if (verb == "toggle-base-layers")
     {
         if (ExportComponent* component = findComponent(first))
@@ -2126,6 +2272,50 @@ bool DomDownToolPreview::PreviewController::HandleExportComposerEvent(
         if (ExportComponent* component = findComponent(first))
         {
             component->includeLabels = checked;
+        }
+    }
+    else if (verb == "toggle-admin-level")
+    {
+        ExportComponent* component = findComponent(first);
+        const size_t split = second.find('-');
+        const std::optional<uint32_t> index =
+            split == std::string::npos ? std::nullopt : ParseUnsigned(second.substr(0, split));
+        const std::optional<DownTool::AdministrativeLevel> level =
+            split == std::string::npos ? std::nullopt :
+            DownTool::ParseAdministrativeLevelKey(std::string_view(second).substr(split + 1));
+        if (component != nullptr && index && level && *index < component->sources.size() &&
+            IsAdministrativeNameSource(component->sources[*index]))
+        {
+            ExportSourceEntry& source = component->sources[*index];
+            DownTool::AdministrativeLevels levels =
+                EffectiveAdministrativeLevels(source, ExportZoomForDefaults(exportZoomValue_));
+            if (checked)
+            {
+                levels.insert(*level);
+            }
+            else
+            {
+                levels.erase(*level);
+            }
+            source.SetAdministrativeLevels(levels);
+        }
+    }
+    else if (verb == "toggle-line-labels")
+    {
+        ExportComponent* component = findComponent(first);
+        const std::optional<uint32_t> index = ParseUnsigned(second);
+        if (component != nullptr && index && *index < component->sources.size())
+        {
+            component->sources[*index].SetShowLineLabels(checked);
+        }
+    }
+    else if (verb == "reset-admin-levels" && fromClick)
+    {
+        ExportComponent* component = findComponent(first);
+        const std::optional<uint32_t> index = ParseUnsigned(second);
+        if (component != nullptr && index && *index < component->sources.size())
+        {
+            component->sources[*index].SetAdministrativeLevels(std::nullopt);
         }
     }
     else

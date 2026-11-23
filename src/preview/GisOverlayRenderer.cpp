@@ -16,6 +16,7 @@
 #include <fmt/format.h>
 
 #include "AmapVectorTileGrid.h"
+#include "../map/LineLabel.h"
 #include "../map/PointLabel.h"
 
 #include "include/core/SkCanvas.h"
@@ -219,6 +220,15 @@ struct DomDownToolPreview::GisOverlayRenderer::PreparedData
         uint32_t maxZoom;
     };
     std::array<std::vector<LabelAnchor>, kCategoryCount> labelsByCategory;
+    // 道路、铁路、河流名称：保存经纬度路径，按当前显示像素重新排版。
+    struct LineLabelAnchor
+    {
+        std::vector<DownTool::LonLat> path;
+        std::shared_ptr<const DownTool::LineLabel> label;
+        uint32_t minZoom;
+        uint32_t maxZoom;
+    };
+    std::array<std::vector<LineLabelAnchor>, kCategoryCount> lineLabelsByCategory;
 };
 
 struct DomDownToolPreview::GisOverlayRenderer::PreparedRenderCache
@@ -235,6 +245,7 @@ struct DomDownToolPreview::GisOverlayRenderer::PreparedRenderCache
     double labelScale = 0.;
     std::array<SkColor, kCategoryCount> labelColors{};
     std::vector<DownTool::PositionedPointLabel> labels;
+    std::vector<DownTool::PositionedLineLabel> lineLabels;
     struct LabelSprite
     {
         sk_sp<SkImage> image;
@@ -578,6 +589,7 @@ void DomDownToolPreview::GisOverlayRenderer::drawPointLabels(
             }
         }
         renderCache_->labels = DownTool::PlacePointLabels(std::move(candidates));
+        renderCache_->lineLabels = placeLineLabels(transform, categories, colors);
         renderCache_->labelScale = transform.displayScale;
         renderCache_->labelColors = labelColors;
     }
@@ -592,6 +604,13 @@ void DomDownToolPreview::GisOverlayRenderer::drawPointLabels(
     renderCache_->spriteDeadline = canvas.recordingContext()
         ? std::chrono::steady_clock::now() + std::chrono::milliseconds(2)
         : std::chrono::steady_clock::time_point::max();
+    for (const auto& label : renderCache_->lineLabels)
+    {
+        if (visible.Intersects(label.GetBounds()))
+        {
+            label.Draw(canvas, x, y);
+        }
+    }
     for (const auto& label : renderCache_->labels)
     {
         if (visible.Intersects(label.GetBounds()))
@@ -599,6 +618,45 @@ void DomDownToolPreview::GisOverlayRenderer::drawPointLabels(
             renderCache_->drawLabel(canvas, label, x, y);
         }
     }
+}
+
+std::vector<DownTool::PositionedLineLabel> DomDownToolPreview::GisOverlayRenderer::placeLineLabels(
+    const ViewportTransform& transform, const GisOverlayCategories& categories,
+    const std::map<GisOverlayCategory, DownTool::AmapVectorColor>& colors) const
+{
+    std::vector<DownTool::GisSpatialBounds> occupied;
+    occupied.reserve(renderCache_->labels.size());
+    for (const auto& label : renderCache_->labels)
+    {
+        occupied.push_back(label.GetBounds());
+    }
+    std::vector<DownTool::LineLabelCandidate> candidates;
+    for (const auto category : categories)
+    {
+        if (colors.at(category).alpha == 0)
+        {
+            continue;
+        }
+        for (const auto& anchor : renderCache_->data->lineLabelsByCategory[categoryIndex(category)])
+        {
+            if (!isFeatureVisibleAtZoom(anchor.minZoom, anchor.maxZoom, transform.sourceZoom))
+            {
+                continue;
+            }
+            DownTool::LineLabelCandidate candidate{anchor.label, {}};
+            candidate.path.reserve(anchor.path.size());
+            for (const auto& coordinate : anchor.path)
+            {
+                if (const auto point = transform.sourcePointForLonLat(coordinate))
+                {
+                    candidate.path.push_back(
+                        {point->x * transform.displayScale, point->y * transform.displayScale});
+                }
+            }
+            candidates.push_back(std::move(candidate));
+        }
+    }
+    return DownTool::PlaceLineLabels(std::move(candidates), occupied);
 }
 
 void DomDownToolPreview::GisOverlayRenderer::Draw(
@@ -1145,6 +1203,19 @@ std::shared_ptr<const DomDownToolPreview::GisOverlayRenderer::PreparedData> DomD
         }
         if (!feature.geometryParts.empty())
         {
+            if (const auto lineLabel = DownTool::LineLabel::Create(
+                    sourceFeature, DownTool::ClassifyAmapVectorFeature(sourceFeature)))
+            {
+                auto& anchors = preparedData->lineLabelsByCategory[categoryIndex(category)];
+                for (const auto& part : feature.geometryParts)
+                {
+                    anchors.push_back({part, lineLabel, feature.minZoom, feature.maxZoom});
+                }
+            }
+            if (sourceFeature.IsLabelOnly())
+            {
+                continue;
+            }
             if (const auto label = DownTool::PointLabel::Create(sourceFeature))
             {
                 auto& anchors = preparedData->labelsByCategory[categoryIndex(category)];

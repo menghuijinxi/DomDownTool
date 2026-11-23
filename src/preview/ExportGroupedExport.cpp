@@ -24,6 +24,95 @@
 
 namespace DomDownToolPreview
 {
+namespace
+{
+DownTool::VectorDataSource GisSourceProvider(const ExportSourceEntry& source)
+{
+    return source.id.starts_with("gis.tencent.") ? DownTool::VectorDataSource::Tencent :
+        source.id.starts_with("gis.baidu.") ? DownTool::VectorDataSource::Baidu :
+        DownTool::VectorDataSource::Amap;
+}
+} // namespace
+
+bool IsAdministrativeNameSource(const ExportSourceEntry& source)
+{
+    return source.kind == ExportSourceKind::Gis && source.GetShapefile().GetPath().empty() &&
+        (source.id == "gis.admin" || source.id.ends_with(".admin"));
+}
+
+bool HasAdministrativeNameSource(const std::vector<ExportContentGroup>& groups)
+{
+    return std::ranges::any_of(groups, [](const ExportContentGroup& group)
+    {
+        return std::ranges::any_of(group.components, [](const ExportComponent& component)
+        {
+            return std::ranges::any_of(component.sources, IsAdministrativeNameSource);
+        });
+    });
+}
+
+std::map<DownTool::VectorDataSource, double> AdministrativeLabelScales(
+    const std::vector<ExportSourceEntry>& sources)
+{
+    std::map<DownTool::VectorDataSource, double> scales;
+    for (const ExportSourceEntry& source : sources)
+    {
+        if (!IsAdministrativeNameSource(source))
+        {
+            continue;
+        }
+        scales[GisSourceProvider(source)] = source.GetAdministrativeLabelScale();
+    }
+    return scales;
+}
+
+bool HasLineLabelOption(const ExportSourceEntry& source)
+{
+    return source.kind == ExportSourceKind::Gis && source.GetShapefile().GetPath().empty() &&
+        !IsAdministrativeNameSource(source) && DownTool::HasLineLabels(source.gisCategory);
+}
+
+std::set<std::pair<DownTool::VectorDataSource, DownTool::AmapVectorRenderCategory>>
+HiddenLineLabels(const std::vector<ExportSourceEntry>& sources)
+{
+    using Category = DownTool::AmapVectorRenderCategory;
+    std::set<std::pair<DownTool::VectorDataSource, Category>> hidden;
+    for (const ExportSourceEntry& source : sources)
+    {
+        if (!HasLineLabelOption(source) || source.GetShowLineLabels())
+        {
+            continue;
+        }
+        const DownTool::VectorDataSource provider = GisSourceProvider(source);
+        if (source.gisCategory != Category::All)
+        {
+            hidden.insert({provider, source.gisCategory});
+            continue;
+        }
+        for (const Category category : {Category::Road, Category::Highway, Category::Subway,
+                                        Category::Water, Category::Other})
+        {
+            hidden.insert({provider, category});
+        }
+    }
+    return hidden;
+}
+
+bool HasVisibleLineLabels(const std::vector<ExportSourceEntry>& sources)
+{
+    return std::ranges::any_of(sources, [](const ExportSourceEntry& source)
+    {
+        return HasLineLabelOption(source) && source.GetShowLineLabels();
+    });
+}
+
+DownTool::AdministrativeLevels EffectiveAdministrativeLevels(
+    const ExportSourceEntry& source, uint32_t zoom)
+{
+    return source.GetAdministrativeLevels().value_or(
+        DownTool::DefaultAdministrativeLevelsForZoom(zoom));
+}
+
 void ConfigureGisVectorSources(DownTool::AmapVectorDownloadOptions& options,
                                const std::vector<ExportSourceEntry>& sources)
 {
@@ -37,6 +126,8 @@ void ConfigureGisVectorSources(DownTool::AmapVectorDownloadOptions& options,
     std::set<DownTool::AmapVectorRenderCategory> remoteCategories;
     std::set<DownTool::AmapVectorRenderCategory> tencentCategories;
     std::set<DownTool::AmapVectorRenderCategory> baiduCategories;
+    std::map<DownTool::VectorDataSource, DownTool::AdministrativeLevels> administrativeLevels;
+    std::set<DownTool::VectorDataSource> regularPointProviders;
     std::vector<DownTool::ShapefileImportOptions> shapefiles;
     for (const auto& source : sources)
     {
@@ -46,20 +137,34 @@ void ConfigureGisVectorSources(DownTool::AmapVectorDownloadOptions& options,
         }
         if (source.GetShapefile().GetPath().empty())
         {
+            DownTool::VectorDataSource provider = DownTool::VectorDataSource::Amap;
             if (source.id.starts_with("gis.tencent."))
             {
                 includeTencent = true;
                 tencentCategories.insert(source.gisCategory);
+                provider = DownTool::VectorDataSource::Tencent;
             }
             else if (source.id.starts_with("gis.baidu."))
             {
                 includeBaidu = true;
                 baiduCategories.insert(source.gisCategory);
+                provider = DownTool::VectorDataSource::Baidu;
             }
             else
             {
                 includeAmap = true;
                 remoteCategories.insert(source.gisCategory);
+            }
+            if (IsAdministrativeNameSource(source))
+            {
+                const DownTool::AdministrativeLevels levels =
+                    EffectiveAdministrativeLevels(source, options.zoom);
+                administrativeLevels[provider].insert(levels.begin(), levels.end());
+            }
+            else if (source.gisCategory == DownTool::AmapVectorRenderCategory::Point ||
+                     source.gisCategory == DownTool::AmapVectorRenderCategory::All)
+            {
+                regularPointProviders.insert(provider);
             }
             continue;
         }
@@ -83,13 +188,29 @@ void ConfigureGisVectorSources(DownTool::AmapVectorDownloadOptions& options,
     options.SetIncludeTencentSource(includeTencent);
     options.SetIncludeBaiduSource(includeBaidu);
     options.SetShapefiles(shapefiles);
+    options.SetAdministrativeLabelLevels(administrativeLevels);
     const auto originalFilter = options.GetFeatureFilter();
     options.SetFeatureFilter([remoteCategories, tencentCategories, baiduCategories,
-        originalFilter](const auto& feature)
+        administrativeLevels, regularPointProviders, originalFilter](const auto& feature)
     {
         if (originalFilter && !originalFilter(feature))
         {
             return false;
+        }
+        const auto levels = administrativeLevels.find(feature.GetDataSource());
+        if (levels != administrativeLevels.end())
+        {
+            // 行政地名只由“行政地名”图源决定；它单独使用时不导出其他 POI。
+            if (const auto level = DownTool::ClassifyAdministrativeLabel(feature))
+            {
+                return levels->second.contains(*level);
+            }
+            if (!regularPointProviders.contains(feature.GetDataSource()) &&
+                DownTool::ClassifyAmapVectorFeature(feature) ==
+                    DownTool::AmapVectorRenderCategory::Point)
+            {
+                return false;
+            }
         }
         if (feature.GetDataSource() == DownTool::VectorDataSource::Tencent)
         {
@@ -105,6 +226,28 @@ void ConfigureGisVectorSources(DownTool::AmapVectorDownloadOptions& options,
                remoteCategories.contains(DownTool::AmapVectorRenderCategory::All) ||
                remoteCategories.contains(DownTool::ClassifyAmapVectorFeature(feature));
     });
+}
+
+DownTool::GisSpatialRange ExportGisImageSpatialRange(const ExportConfiguration& configuration)
+{
+    DownTool::GisSpatialRange range;
+    range.SetExcludedPolygons(DownTool::GetRegionPolygons(
+        configuration.GetDownloadRegions(), DownTool::DownloadRegionRole::ExcludeGis));
+    const auto bounds = configuration.rangeMode == ExportRangeMode::CenterRadius ?
+        DownTool::CalculateGeographicBounds(configuration.centerWgs84, configuration.radiusMeters) :
+        DownTool::CalculateGeographicBounds(configuration.polygonsWgs84);
+    if (!bounds)
+    {
+        return range;
+    }
+    // 一个瓦片的经度跨度；纬度方向的瓦片跨度更小，用同一值外扩只会更宽松。
+    const double tileDegrees = 360. / std::ldexp(1., static_cast<int>(configuration.zoom));
+    const double west = std::max(-180., bounds->west - tileDegrees);
+    const double east = std::min(180., bounds->east + tileDegrees);
+    const double south = std::max(-85., bounds->south - tileDegrees);
+    const double north = std::min(85., bounds->north + tileDegrees);
+    range.SetIncludedPolygons({{{west, south}, {east, south}, {east, north}, {west, north}}});
+    return range;
 }
 
 DownTool::GisSpatialRange ExportGisSpatialRange(const ExportConfiguration& configuration)
@@ -420,6 +563,25 @@ Json SourceToJson(const ExportSourceEntry& source)
                 {"path", PathToUtf8(source.GetShapefile().GetPath())},
                 {"heightField", source.GetShapefile().GetHeightField()}};
         }
+        // 未手动选择时按导出层级自动决定，不写入记录，修改层级后会随之变化。
+        if (IsAdministrativeNameSource(source) && source.GetAdministrativeLevels())
+        {
+            Json levels = Json::array();
+            for (const DownTool::AdministrativeLevel level : *source.GetAdministrativeLevels())
+            {
+                levels.push_back(std::string(DownTool::GetAdministrativeLevelKey(level)));
+            }
+            json["administrativeLevels"] = std::move(levels);
+        }
+        if (IsAdministrativeNameSource(source) && source.GetAdministrativeLabelScale() != 1.)
+        {
+            json["administrativeLabelScale"] = source.GetAdministrativeLabelScale();
+        }
+        // 默认显示名称，只在关闭时写入记录。
+        if (HasLineLabelOption(source) && !source.GetShowLineLabels())
+        {
+            json["showLineLabels"] = false;
+        }
     }
     if (!source.multidateYear.empty())
     {
@@ -478,6 +640,31 @@ std::optional<ExportSourceEntry> SourceFromJson(const Json& json)
         options.SetHeightField(JsonString(*imported, "heightField"));
         source.SetShapefile(options);
     }
+    if (const auto levels = json.find("administrativeLevels"); levels != json.end())
+    {
+        if (!levels->is_array())
+        {
+            return std::nullopt;
+        }
+        // 未来版本新增的等级键在旧程序中忽略，不让整份任务记录失效。
+        DownTool::AdministrativeLevels selected;
+        for (const Json& key : *levels)
+        {
+            if (!key.is_string())
+            {
+                continue;
+            }
+            if (const auto level = DownTool::ParseAdministrativeLevelKey(key.get<std::string>()))
+            {
+                selected.insert(*level);
+            }
+        }
+        source.SetAdministrativeLevels(selected);
+    }
+    source.SetAdministrativeLabelScale(std::clamp(
+        JsonNumber(json, "administrativeLabelScale", 1.), kMinimumAdministrativeLabelScale,
+        kMaximumAdministrativeLabelScale));
+    source.SetShowLineLabels(JsonBool(json, "showLineLabels", true));
     return source;
 }
 
@@ -542,7 +729,9 @@ Json ComponentToJson(const ExportComponent& component)
             {"followBaseElevation", component.followBaseElevation},
             {"basePlateComponentId", component.basePlateComponentId},
             {"includeBaseLayers", component.includeBaseLayers},
-            {"includeLabels", component.includeLabels}};
+            {"includeLabels", component.includeLabels},
+            {"fitAdministrativeLabelsToImage", component.fitAdministrativeLabelsToImage},
+            {"gisLineScale", component.gisLineScale}};
 }
 
 std::optional<ExportComponent> ComponentFromJson(const Json& json)
@@ -658,6 +847,10 @@ std::optional<ExportComponent> ComponentFromJson(const Json& json)
     component.basePlateComponentId = JsonString(json, "basePlateComponentId");
     component.includeBaseLayers = JsonBool(json, "includeBaseLayers", true);
     component.includeLabels = JsonBool(json, "includeLabels", false);
+    component.fitAdministrativeLabelsToImage =
+        JsonBool(json, "fitAdministrativeLabelsToImage", false);
+    component.gisLineScale = std::clamp(
+        JsonNumber(json, "gisLineScale", 1.), kMinimumGisLineScale, kMaximumGisLineScale);
     return component;
 }
 
@@ -1556,18 +1749,25 @@ bool ExportGroupedRunner::Run(
                 options.vectorDownload.polygonsWgs84 =
                     queuedExport.configuration.polygonsWgs84;
                 options.vectorDownload.SetGisSpatialRange(
-                    ExportGisSpatialRange(queuedExport.configuration));
+                    ExportGisImageSpatialRange(queuedExport.configuration));
                 options.vectorDownload.zoom = queuedExport.configuration.zoom;
                 ConfigureGisVectorSources(options.vectorDownload, component.sources);
                 options.vectorDownload.includeBaseLayers = true;
-                options.vectorDownload.includeLabels = GisCategories(component).contains(
-                    DownTool::AmapVectorRenderCategory::Point);
+                options.vectorDownload.includeLabels =
+                    GisCategories(component).contains(DownTool::AmapVectorRenderCategory::Point) ||
+                    HasVisibleLineLabels(component.sources);
                 options.vectorDownload.cancellationRequested = [&manager]
                 {
                     return manager.IsCancellationRequested();
                 };
                 options.render.categories = GisCategories(component);
                 options.render.colors = GisColors(component);
+                options.render.SetAdministrativeLabelScales(
+                    AdministrativeLabelScales(component.sources));
+                options.render.SetFitAdministrativeLabelsToImage(
+                    merged && component.fitAdministrativeLabelsToImage);
+                options.render.SetLineScale(component.gisLineScale);
+                options.render.SetHiddenLineLabels(HiddenLineLabels(component.sources));
                 options.render.pngTileCachePath = temporaryRoot / "png";
                 options.render.cancellationRequested = options.vectorDownload.cancellationRequested;
                 DownTool::AmapVectorPngDownloader downloader;
@@ -1782,6 +1982,8 @@ bool ExportGroupedRunner::Run(
                 download.SetGisSpatialRange(ExportGisSpatialRange(queuedExport.configuration));
                 download.zoom = queuedExport.configuration.zoom;
                 ConfigureGisVectorSources(download, component.sources);
+                // 建筑模型只用建筑面，不需要补充下载行政地名。
+                download.SetAdministrativeLabelLevels({});
                 download.includeBaseLayers = true;
                 download.includeLabels = false;
                 const auto sourceFilter = download.GetFeatureFilter();

@@ -18,6 +18,7 @@
 #include <utility>
 #include <vector>
 
+#include "AdministrativeLabel.h"
 #include "AmapVectorPngDownloader.h"
 #include "DataType.h"
 #include "FbxDistanceLod.h"
@@ -121,9 +122,27 @@ struct ExportSourceEntry
 
     const DownTool::ShapefileImportOptions& GetShapefile() const { return shapefile_; }
     void SetShapefile(const DownTool::ShapefileImportOptions& value) { shapefile_ = value; }
+    // 仅用于“行政地名”图源。空值表示未手动选择，按导出层级自动决定等级。
+    const std::optional<DownTool::AdministrativeLevels>& GetAdministrativeLevels() const
+    {
+        return administrativeLevels_;
+    }
+    void SetAdministrativeLevels(const std::optional<DownTool::AdministrativeLevels>& value)
+    {
+        administrativeLevels_ = value;
+    }
+    // 仅用于“行政地名”图源：图片输出中地名字号的倍数。
+    double GetAdministrativeLabelScale() const { return administrativeLabelScale_; }
+    void SetAdministrativeLabelScale(double value) { administrativeLabelScale_ = value; }
+    // 仅用于道路、高速、地铁、水、其他等线类图源：图片输出中是否沿线显示名称和路牌号。
+    bool GetShowLineLabels() const { return showLineLabels_; }
+    void SetShowLineLabels(bool value) { showLineLabels_ = value; }
 
 protected:
     DownTool::ShapefileImportOptions shapefile_;
+    std::optional<DownTool::AdministrativeLevels> administrativeLevels_;
+    double administrativeLabelScale_ = 1.;
+    bool showLineLabels_ = true;
 };
 
 struct ExportComponent
@@ -155,6 +174,11 @@ struct ExportComponent
     std::string basePlateComponentId;
     bool includeBaseLayers = true;
     bool includeLabels = false;
+    // 图片类组件（大图、标准 XYZ、底板模型）：GIS 线宽倍数。
+    double gisLineScale = 1.;
+    // 仅合并大图：行政地名是否按图片尺寸自动放大。适合把大图当一张图片整体查看；
+    // 在 Cesium、UE 中拉近查看时应关闭，否则地名会被放得很大。
+    bool fitAdministrativeLabelsToImage = false;
 
     uint32_t GetTerrainMaximumTriangles() const { return terrainMaximumTriangles_; }
     void SetTerrainMaximumTriangles(uint32_t value) { terrainMaximumTriangles_ = value; }
@@ -272,11 +296,45 @@ protected:
     std::vector<ExportSourceEntry> executionVectorSources_;
 };
 
+// 高德、腾讯、百度的“行政地名”图源：只导出行政地名，可按等级选择。
+[[nodiscard]] bool IsAdministrativeNameSource(const ExportSourceEntry& source);
+
+[[nodiscard]] bool HasAdministrativeNameSource(const std::vector<ExportContentGroup>& groups);
+
+// 行政地名字号倍数允许的范围；超出范围的输入会被截到边界。
+inline constexpr double kMinimumAdministrativeLabelScale = 0.5;
+inline constexpr double kMaximumAdministrativeLabelScale = 32.;
+
+[[nodiscard]] std::map<DownTool::VectorDataSource, double> AdministrativeLabelScales(
+    const std::vector<ExportSourceEntry>& sources);
+
+// 线类在线图源（道路、高速、地铁、水、其他、全部）可以开关沿线名称；导入的 SHP 不提供该选项。
+[[nodiscard]] bool HasLineLabelOption(const ExportSourceEntry& source);
+
+// 关闭了“显示名称”的图源对应的“数据来源 + 类别”，交给渲染器跳过这些名称。
+[[nodiscard]] std::set<std::pair<DownTool::VectorDataSource, DownTool::AmapVectorRenderCategory>>
+HiddenLineLabels(const std::vector<ExportSourceEntry>& sources);
+
+// 至少一个图源要显示沿线名称时为真；高德的名称在标注图层，需要一并下载。
+[[nodiscard]] bool HasVisibleLineLabels(const std::vector<ExportSourceEntry>& sources);
+
+// 手动选择过等级时使用该选择，否则按导出显示层级给出默认等级。
+[[nodiscard]] DownTool::AdministrativeLevels EffectiveAdministrativeLevels(
+    const ExportSourceEntry& source, uint32_t zoom);
+
 void ConfigureGisVectorSources(DownTool::AmapVectorDownloadOptions& options,
                                const std::vector<ExportSourceEntry>& sources);
 
 [[nodiscard]] DownTool::GisSpatialRange ExportGisSpatialRange(
     const ExportConfiguration& configuration);
+
+// 图片输出（大图、XYZ、FBX 贴图）用的范围：不按下载多边形精确裁剪，而是取范围外接矩形外扩
+// 一个导出层级瓦片，使 GIS 与卫星图一样铺满与范围相交的完整瓦片；GIS 排除区照常生效。
+[[nodiscard]] DownTool::GisSpatialRange ExportGisImageSpatialRange(
+    const ExportConfiguration& configuration);
+
+inline constexpr double kMinimumGisLineScale = 0.25;
+inline constexpr double kMaximumGisLineScale = 16.;
 
 struct ExportTaskRecord
 {
