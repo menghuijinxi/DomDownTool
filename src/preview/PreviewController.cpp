@@ -1130,6 +1130,12 @@ std::optional<ExportConfiguration> loadLegacyTaskConfiguration(
             configuration.exportBuildingFbx = genericBuildingFbxValue == "是";
             continue;
         }
+        const std::string whiteModel = conversionRecordValue(line, "建筑 FBX 白模: ");
+        if (!whiteModel.empty())
+        {
+            configuration.SetBuildingWhiteModel(whiteModel == "是");
+            continue;
+        }
         const std::string buildingFbxTextureModeValue = conversionRecordValue(
             line, "建筑 FBX 贴图模式: ");
         if (!buildingFbxTextureModeValue.empty())
@@ -5663,6 +5669,7 @@ DomDownToolPreview::PreviewController::BuildExportConfiguration(std::string& err
             else if (component.kind == ExportComponentKind::BuildingModel)
             {
                 configuration.exportBuildingFbx = true;
+                configuration.SetBuildingWhiteModel(component.GetBuildingWhiteModel());
                 configuration.exportFbx = true;
             }
             else if (component.kind == ExportComponentKind::GeoJson)

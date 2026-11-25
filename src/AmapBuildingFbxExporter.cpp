@@ -10,6 +10,7 @@
 #include <fstream>
 #include <limits>
 #include <map>
+#include <memory>
 #include <numbers>
 #include <optional>
 #include <random>
@@ -632,12 +633,39 @@ namespace
         return polygons;
     }
 
+    void RemoveStraightEdgePoints(Ring& ring)
+    {
+        Ring corners;
+        corners.reserve(ring.size());
+        for (size_t i = 0; i < ring.size(); ++i)
+        {
+            const Point2& previous = ring[(i + ring.size() - 1) % ring.size()];
+            const Point2& point = ring[i];
+            const Point2& next = ring[(i + 1) % ring.size()];
+            const double ax = point.x - previous.x;
+            const double ay = point.y - previous.y;
+            const double bx = next.x - point.x;
+            const double by = next.y - point.y;
+            const double dot = ax * bx + ay * by;
+            // 仅合并同向直边，角度容差用于吸收投影浮点误差。
+            constexpr double kCollinearTolerance = 1.e-9;
+            if (dot <= 0. || std::abs(ax * by - ay * bx) > kCollinearTolerance * dot)
+            {
+                corners.push_back(point);
+            }
+        }
+        if (corners.size() >= 3)
+        {
+            ring = std::move(corners);
+        }
+    }
+
     BuildingGeometry BuildBuildingGeometry(
         const DownTool::AmapVectorFeature& feature,
-        const DownTool::LonLat& centerWgs84)
+        const DownTool::AmapBuildingFbxExportOptions& options)
     {
-        const double centerMercatorX = LongitudeToWebMercatorX(centerWgs84.lon);
-        const double centerMercatorY = LatitudeToWebMercatorY(centerWgs84.lat);
+        const double centerMercatorX = LongitudeToWebMercatorX(options.centerWgs84.lon);
+        const double centerMercatorY = LatitudeToWebMercatorY(options.centerWgs84.lat);
         std::vector<Ring> rings;
         rings.reserve(feature.geometryParts.size());
         Bounds2 bounds;
@@ -659,6 +687,10 @@ namespace
                 totalX += point.x;
                 totalY += point.y;
                 pointCount++;
+            }
+            if (options.GetBuildingWhiteModel())
+            {
+                RemoveStraightEdgePoints(ring);
             }
             rings.push_back(std::move(ring));
         }
@@ -1334,7 +1366,7 @@ namespace
         {
             return std::nullopt;
         }
-        BuildingGeometry geometry = BuildBuildingGeometry(feature, options.centerWgs84);
+        BuildingGeometry geometry = BuildBuildingGeometry(feature, options);
         if (geometry.polygons.empty() || !geometry.bounds.IsValid() ||
             geometry.wallLengthCentimeters <= 1.e-6)
         {
@@ -1514,17 +1546,13 @@ namespace
     void AppendWallRingGeometry(
         const Ring& ring,
         bool hole,
-        double heightCentimeters,
+        double textureWallWidth,
         double bottomCentimeters,
         double topCentimeters,
-        const TextureInfo& texture,
         BuildingMeshData& mesh)
     {
         const double signedArea = SignedArea(ring);
         const bool useRightNormal = (signedArea > 0.) != hole;
-        const double textureWallWidth = heightCentimeters /
-            std::max(1., static_cast<double>(texture.height)) *
-            std::max(1., static_cast<double>(texture.width));
         double currentU = 0.;
         for (size_t index = 0; index < ring.size(); index++)
         {
@@ -1541,7 +1569,8 @@ namespace
             const std::array<double, 3> normal = useRightNormal ?
                 std::array<double, 3>{ dy, -dx, 0. } :
                 std::array<double, 3>{ -dy, dx, 0. };
-            const double nextU = currentU + segmentLength / std::max(1., textureWallWidth);
+            const double nextU = textureWallWidth > 0. ?
+                currentU + segmentLength / textureWallWidth : 0.;
 
             // Assimp/FBX 的 V 从下向上递增，墙脚对应贴图底边。
             AppendWallQuad(
@@ -1562,10 +1591,9 @@ namespace
 
     void AppendWallGeometry(
         const BuildingGeometry& geometry,
-        double heightCentimeters,
+        double textureWallWidth,
         double bottomCentimeters,
         double topCentimeters,
-        const TextureInfo& texture,
         BuildingMeshData& mesh)
     {
         for (const BuildingPolygon& polygon : geometry.polygons)
@@ -1575,10 +1603,9 @@ namespace
                 AppendWallRingGeometry(
                     polygonRing.ring,
                     polygonRing.hole,
-                    heightCentimeters,
+                    textureWallWidth,
                     bottomCentimeters,
                     topCentimeters,
-                    texture,
                     mesh);
             }
         }
@@ -2599,8 +2626,11 @@ namespace
         mesh->mNumVertices = static_cast<unsigned int>(meshData.vertices.size());
         mesh->mVertices = new aiVector3D[mesh->mNumVertices];
         mesh->mNormals = new aiVector3D[mesh->mNumVertices];
-        mesh->mTextureCoords[0] = new aiVector3D[mesh->mNumVertices];
-        mesh->mNumUVComponents[0] = 2;
+        if (!meshData.texturePath.empty())
+        {
+            mesh->mTextureCoords[0] = std::make_unique<aiVector3D[]>(mesh->mNumVertices).release();
+            mesh->mNumUVComponents[0] = 2;
+        }
         if (meshData.usesAtlasTransform)
         {
             mesh->mTextureCoords[1] = new aiVector3D[mesh->mNumVertices];
@@ -2619,10 +2649,13 @@ namespace
                 static_cast<float>(vertex.normal[0]),
                 static_cast<float>(vertex.normal[1]),
                 static_cast<float>(vertex.normal[2]));
-            mesh->mTextureCoords[0][index] = aiVector3D(
-                static_cast<float>(vertex.u),
-                static_cast<float>(vertex.v),
-                0.f);
+            if (mesh->HasTextureCoords(0))
+            {
+                mesh->mTextureCoords[0][index] = aiVector3D(
+                    static_cast<float>(vertex.u),
+                    static_cast<float>(vertex.v),
+                    0.f);
+            }
             if (meshData.usesAtlasTransform)
             {
                 mesh->mTextureCoords[1][index] = aiVector3D(
@@ -2658,6 +2691,13 @@ namespace
         const aiString materialName(meshData.materialName);
         material->AddProperty(&materialName, AI_MATKEY_NAME);
 
+        aiColor3D diffuseColor(1.f, 1.f, 1.f);
+        material->AddProperty(&diffuseColor, 1, AI_MATKEY_COLOR_DIFFUSE);
+        if (meshData.texturePath.empty())
+        {
+            return material;
+        }
+
         const std::string texturePath = ToPortableRelativePath(
             meshData.texturePath,
             fbxPath.parent_path());
@@ -2670,8 +2710,6 @@ namespace
         material->AddProperty(&mapModeU, 1, AI_MATKEY_MAPPINGMODE_U_DIFFUSE(0));
         material->AddProperty(&mapModeV, 1, AI_MATKEY_MAPPINGMODE_V_DIFFUSE(0));
 
-        aiColor3D diffuseColor(1.f, 1.f, 1.f);
-        material->AddProperty(&diffuseColor, 1, AI_MATKEY_COLOR_DIFFUSE);
         return material;
     }
 
@@ -2776,6 +2814,12 @@ bool DownTool::PrepareAmapBuildingTextureSelections(
     {
         return false;
     }
+    if (options.GetBuildingWhiteModel())
+    {
+        selections.clear();
+        error.clear();
+        return true;
+    }
     TextureLibrary library;
     if (!LoadTextureLibrary(options, library, error))
     {
@@ -2819,30 +2863,24 @@ DownTool::AmapBuildingFbxExportResult DownTool::ExportAmapBuildingScene(
     }
     const double chunkSideCentimeters = options.GetChunkSizeMeters() * 100.;
 
+    const bool whiteModel = options.GetBuildingWhiteModel();
     TextureLibrary textureLibrary;
-    if (!LoadTextureLibrary(options, textureLibrary, result.error))
+    std::vector<SatelliteRoofTextureInfo> satelliteRoofTextures;
+    if (!whiteModel &&
+        (!LoadTextureLibrary(options, textureLibrary, result.error) ||
+         !ValidateTextureSelections(
+             decodedData.features.size(), textureLibrary, options, result.error) ||
+         !BuildSatelliteRoofTextureList(options, satelliteRoofTextures, result.error)))
     {
         return result;
     }
     const auto& selections = options.GetTextureSelections();
-    if (!ValidateTextureSelections(
-        decodedData.features.size(), textureLibrary, options, result.error))
-    {
-        return result;
-    }
-
-    std::vector<SatelliteRoofTextureInfo> satelliteRoofTextures;
-    if (!BuildSatelliteRoofTextureList(options, satelliteRoofTextures, result.error))
-    {
-        return result;
-    }
-
-    const bool useWallAtlas =
-        options.wallTextureMode == AmapBuildingFbxTextureMode::MergedAtlas;
+    const bool useWallAtlas = options.wallTextureMode == AmapBuildingFbxTextureMode::MergedAtlas;
     const bool useRoofAtlas =
         options.roofTextureMode == AmapBuildingFbxRoofTextureMode::MergedAtlas;
     const bool useSatelliteRoof =
         options.roofTextureMode == AmapBuildingFbxRoofTextureMode::Satellite;
+    std::map<BuildingChunkIndex, BuildingMeshData> whiteChunks;
     BuildingChunkBuckets wallChunkBuckets;
     BuildingChunkBuckets roofChunkBuckets;
     std::set<std::filesystem::path> copiedTextures;
@@ -2856,7 +2894,7 @@ DownTool::AmapBuildingFbxExportResult DownTool::ExportAmapBuildingScene(
             result.error = "建筑 FBX 导出已取消。";
             return result;
         }
-        if (!selections.empty() && !selections[featureIndex])
+        if (!whiteModel && !selections.empty() && !selections[featureIndex])
         {
             continue;
         }
@@ -2873,8 +2911,6 @@ DownTool::AmapBuildingFbxExportResult DownTool::ExportAmapBuildingScene(
             result.error = "建筑分块坐标超出有效范围，请增大分块边长。";
             return result;
         }
-        auto& wallMeshBuckets = wallChunkBuckets[*chunk];
-        auto& roofMeshBuckets = roofChunkBuckets[*chunk];
 
         const double heightCentimeters =
             DownTool::VectorBuildingHeightCentimeters(feature, options.layerHeightCentimeters);
@@ -2883,6 +2919,16 @@ DownTool::AmapBuildingFbxExportResult DownTool::ExportAmapBuildingScene(
         const double bottomCentimeters = terrainHeightRange ? terrainHeightRange->first : 0.;
         const double topCentimeters =
             (terrainHeightRange ? terrainHeightRange->second : 0.) + heightCentimeters;
+        if (whiteModel)
+        {
+            BuildingMeshData& mesh = whiteChunks[*chunk];
+            AppendWallGeometry(geometry, 0., bottomCentimeters, topCentimeters, mesh);
+            AppendRoofGeometry(geometry, topCentimeters, mesh);
+            ++result.buildingCount;
+            continue;
+        }
+        auto& wallMeshBuckets = wallChunkBuckets[*chunk];
+        auto& roofMeshBuckets = roofChunkBuckets[*chunk];
         const AmapBuildingTextureSelection selection = selections.empty() ?
             selector.Select(feature, geometry) : *selections[featureIndex];
         const TextureInfo& wallTexture =
@@ -2894,12 +2940,13 @@ DownTool::AmapBuildingFbxExportResult DownTool::ExportAmapBuildingScene(
             return result;
         }
 
+        const double textureWallWidth = heightCentimeters /
+            std::max(1, wallTexture.height) * std::max(1, wallTexture.width);
         AppendWallGeometry(
             geometry,
-            heightCentimeters,
+            std::max(1., textureWallWidth),
             bottomCentimeters,
             topCentimeters,
-            wallTexture,
             GetMeshBucket(
                 wallMeshBuckets, wallTexture, BuildingMeshKind::Wall, !useWallAtlas).mesh);
         if (useSatelliteRoof)
@@ -2937,7 +2984,17 @@ DownTool::AmapBuildingFbxExportResult DownTool::ExportAmapBuildingScene(
     }
 
     std::vector<BuildingMeshData> meshDatas;
-    if (useWallAtlas || useRoofAtlas)
+    if (whiteModel)
+    {
+        meshDatas.reserve(whiteChunks.size());
+        for (auto& [chunk, mesh] : whiteChunks)
+        {
+            mesh.materialName = "building_white";
+            mesh.name = BuildingChunkMeshName(mesh.materialName, chunk);
+            meshDatas.push_back(std::move(mesh));
+        }
+    }
+    else if (useWallAtlas || useRoofAtlas)
     {
         meshDatas.reserve(2);
         const std::filesystem::path outputDirectory = options.outputPath.parent_path();

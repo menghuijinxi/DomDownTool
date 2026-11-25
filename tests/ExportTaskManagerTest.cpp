@@ -1513,6 +1513,10 @@ bool verifyImportedShapefileTask(const std::filesystem::path& testRoot)
     cesium.id = "cesium";
     cesium.kind = ExportComponentKind::CesiumBuildings;
     cesium.SetCesiumLodLevels(2);
+    buildings.SetBuildingWhiteModel(true);
+    buildings.roofTextureMode = DownTool::AmapBuildingFbxRoofTextureMode::Satellite;
+    buildings.wallTexturePath = root / "missing-wall";
+    buildings.roofTexturePath = root / "missing-roof";
     ExportContentGroup group;
     group.id = "local";
     group.name = "本地";
@@ -1559,6 +1563,7 @@ bool verifyImportedShapefileTask(const std::filesystem::path& testRoot)
     const auto records = restored.GetRecords();
     const auto* record = findRecord(records, taskId);
     return Require(record && record->configuration &&
+                       record->configuration->groups[0].components.at(6).GetBuildingWhiteModel() &&
                        record->configuration->groups[0].components[0].sources[0]
                                .GetShapefile().GetPath() == path &&
                        record->configuration->groups[0].components[0].sources[0]
@@ -1938,6 +1943,8 @@ bool runTest()
                     missingDefaults->configuration->GetDistanceLod().GetTextureRules().empty() &&
                     missingComponent &&
                     missingComponent->GetDistanceLod().GetTriangleRules().empty() &&
+                    !missingDefaults->configuration->GetBuildingWhiteModel() &&
+                    !missingComponent->GetBuildingWhiteModel() &&
                     missingComponent->GetBuildingChunkSizeMeters() == 2200. &&
                     missingComponent->wallTextureMode ==
                         DownTool::AmapBuildingFbxTextureMode::MergedAtlas &&
@@ -1983,6 +1990,14 @@ bool runTest()
         if (!postprocess_test::Require(
                 buildingValidation.empty(),
                 "有效的建筑分块参数没有通过校验：" + buildingValidation))
+        {
+            return false;
+        }
+        buildingComponent.roofTextureMode = DownTool::AmapBuildingFbxRoofTextureMode::Satellite;
+        buildingComponent.SetBuildingWhiteModel(true);
+        if (!postprocess_test::Require(
+                DomDownToolPreview::GroupedExportError(buildingConfiguration).empty(),
+                "白模错误地依赖卫星屋顶的底板模型"))
         {
             return false;
         }
@@ -2476,6 +2491,7 @@ bool runTest()
         configuration.radiusMeters = 1000.;
         configuration.zoom = 15;
         configuration.outputRoot = testRoot / "grouped-output";
+        configuration.SetBuildingWhiteModel(true);
         configuration.SetBuildingChunkSizeMeters(1600.);
         configuration.SetDistanceLod(DownTool::DefaultFbxDistanceLod());
 
@@ -2546,6 +2562,7 @@ bool runTest()
             records.size() == 1 ? records.front().configuration : std::nullopt;
         if (!postprocess_test::Require(
                 configuration.has_value() &&
+                    configuration->GetBuildingWhiteModel() &&
                     configuration->GetBuildingChunkSizeMeters() == 1600. &&
                     configuration->GetDistanceLod() == DownTool::DefaultFbxDistanceLod() &&
                     configuration->groups.size() == 1 &&

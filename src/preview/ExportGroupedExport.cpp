@@ -718,6 +718,7 @@ Json ComponentToJson(const ExportComponent& component)
              component.atlasImageFormat == DownTool::AmapBuildingFbxAtlasImageFormat::Jpg ? "jpg"
                                                                                           : "png"},
             {"layerHeightCentimeters", component.layerHeightCentimeters},
+            {"buildingWhiteModel", component.GetBuildingWhiteModel()},
             {"buildingChunkSizeMeters", component.GetBuildingChunkSizeMeters()},
             {"cesiumErrorMeters", component.GetCesiumErrorMeters()},
             {"cesiumLodLevels", component.GetCesiumLodLevels()},
@@ -831,6 +832,7 @@ std::optional<ExportComponent> ComponentFromJson(const Json& json)
         component.atlasImageFormat = DownTool::AmapBuildingFbxAtlasImageFormat::Jpg;
     }
     component.layerHeightCentimeters = JsonNumber(json, "layerHeightCentimeters", 45.);
+    component.SetBuildingWhiteModel(JsonBool(json, "buildingWhiteModel", false));
     component.SetBuildingChunkSizeMeters(JsonNumber(
         json, "buildingChunkSizeMeters", component.GetBuildingChunkSizeMeters()));
     component.SetCesiumErrorMeters(JsonNumber(json, "cesiumErrorMeters", 1.));
@@ -1194,12 +1196,11 @@ std::string GroupedExportError(const ExportConfiguration& configuration)
                     return "建筑模型的图源必须包含建筑。";
                 }
                 if (component.layerHeightCentimeters <= 0. ||
-                    component.maxWallMaterialsPerBucket == 0)
+                    (!component.GetBuildingWhiteModel() && component.maxWallMaterialsPerBucket == 0))
                 {
                     return "建筑模型的楼层高度或墙体材质上限无效。";
                 }
-                if (component.roofTextureMode ==
-                        DownTool::AmapBuildingFbxRoofTextureMode::Satellite)
+                if (component.UsesSatelliteRoof())
                 {
                     const ExportComponent* basePlate = FindComponent(
                         configuration, component.basePlateComponentId);
@@ -1280,8 +1281,7 @@ bool ExportGroupedRunner::Run(
         for (const ExportComponent& component : group.components)
         {
             if (component.kind == ExportComponentKind::BuildingModel &&
-                component.roofTextureMode ==
-                    DownTool::AmapBuildingFbxRoofTextureMode::Satellite)
+                component.UsesSatelliteRoof())
             {
                 referencedBasePlates.insert(component.basePlateComponentId);
             }
@@ -2084,6 +2084,7 @@ bool ExportGroupedRunner::Run(
             step.configuration.buildingFbxRoofTextureMode = component.roofTextureMode;
             step.configuration.buildingFbxAtlasImageFormat = component.atlasImageFormat;
             step.configuration.buildingLayerHeightCentimeters = component.layerHeightCentimeters;
+            step.configuration.SetBuildingWhiteModel(component.GetBuildingWhiteModel());
             step.configuration.SetBuildingChunkSizeMeters(component.GetBuildingChunkSizeMeters());
             step.configuration.buildingMaxWallMaterialsPerBucket =
                 component.maxWallMaterialsPerBucket;
@@ -2093,8 +2094,7 @@ bool ExportGroupedRunner::Run(
             step.configuration.executionFbxShape = component.shape;
             Json reference;
             bool writeReference = false;
-            if (component.roofTextureMode ==
-                DownTool::AmapBuildingFbxRoofTextureMode::Satellite)
+            if (component.UsesSatelliteRoof())
             {
                 const ExportComponent* basePlate = FindComponent(
                     queuedExport.configuration, component.basePlateComponentId);

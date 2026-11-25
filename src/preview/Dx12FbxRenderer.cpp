@@ -52,6 +52,7 @@
 #include "src/gpu/ganesh/GrDirectContextPriv.h"
 #include "src/gpu/ganesh/d3d/GrD3DGpu.h"
 
+#include "FbxMaterialColor.h"
 #include "preview/SkiaImageCodecs.h"
 
 using Microsoft::WRL::ComPtr;
@@ -63,7 +64,7 @@ constexpr DXGI_FORMAT kDepthFormat = DXGI_FORMAT_D32_FLOAT;
 constexpr std::size_t kMaximumTextures = 1024;
 constexpr int kMaximumTextureDimension = 4096;
 constexpr UINT kFrameCount = 3;
-constexpr UINT kRootConstantCount = 20;
+constexpr UINT kRootConstantCount = 19;
 constexpr UINT kNullTextureDescriptorIndex = static_cast<UINT>(kMaximumTextures);
 constexpr UINT kTextureDescriptorCount = kNullTextureDescriptorIndex + 1;
 constexpr unsigned int kReservedTextureWorkerCoreCount = 2;
@@ -116,6 +117,7 @@ struct CpuBatch
     std::vector<uint32_t> edgeIndices;
     Bounds bounds;
     uint32_t textureIndex = std::numeric_limits<uint32_t>::max();
+    SkColor solidColor = SK_ColorTRANSPARENT;
     bool usesAtlasTransform = false;
 };
 
@@ -171,7 +173,7 @@ struct RootConstants
     float transform[16]{};
     uint32_t textureIndex = std::numeric_limits<uint32_t>::max();
     uint32_t flags = 0;
-    float color[2]{0.28F, 0.62F};
+    SkColor solidColor = SK_ColorTRANSPARENT;
 };
 
 static_assert(sizeof(RootConstants) == kRootConstantCount * sizeof(uint32_t));
@@ -633,7 +635,7 @@ cbuffer Constants : register(b0) {
     row_major float4x4 transform;
     uint textureIndex;
     uint flags;
-    float2 color;
+    uint solidColor;
 };
 struct Input {
     float3 position : POSITION;
@@ -643,6 +645,7 @@ struct Input {
 };
 struct Output {
     float4 position : SV_POSITION;
+    float3 modelPosition : TEXCOORD3;
     float2 uv : TEXCOORD0;
     float2 atlasOffset : TEXCOORD1;
     float2 atlasMax : TEXCOORD2;
@@ -650,6 +653,7 @@ struct Output {
 Output main(Input input) {
     Output output;
     output.position = mul(float4(input.position, 1.0), transform);
+    output.modelPosition = input.position;
     output.uv = input.uv;
     output.atlasOffset = input.atlasOffset;
     output.atlasMax = input.atlasMax;
@@ -664,10 +668,11 @@ cbuffer Constants : register(b0) {
     row_major float4x4 transform;
     uint textureIndex;
     uint flags;
-    float2 color;
+    uint solidColor;
 };
 struct Input {
     float4 position : SV_POSITION;
+    float3 modelPosition : TEXCOORD3;
     float2 uv : TEXCOORD0;
     float2 atlasOffset : TEXCOORD1;
     float2 atlasMax : TEXCOORD2;
@@ -677,7 +682,16 @@ float RepeatCoordinate(float value) {
     return repeated < 0.00001 && value > 0.00001 ? 1.0 : repeated;
 }
 float4 main(Input input) : SV_TARGET {
-    if (textureIndex == 0xffffffff) return float4(color.x, color.y, 0.42, 1.0);
+    if (textureIndex == 0xffffffff) {
+        if (solidColor == 0u) {
+            return float4(0.28, 0.62, 0.42, 1.0);
+        }
+        float3 diffuse = float3((solidColor >> 16) & 255u, (solidColor >> 8) & 255u,
+                                solidColor & 255u) / 255.0;
+        float3 normal = normalize(cross(ddx(input.modelPosition), ddy(input.modelPosition)));
+        float light = 0.58 + 0.42 * abs(dot(normal, normalize(float3(0.35, 0.48, 0.8))));
+        return float4(diffuse * light, 1.0);
+    }
     float2 bottomOriginUv = input.uv;
     if ((flags & 1u) != 0u) {
         float2 repeatedUv = float2(
@@ -693,7 +707,7 @@ cbuffer Constants : register(b0) {
     row_major float4x4 transform;
     uint textureIndex;
     uint flags;
-    float2 color;
+    uint solidColor;
 };
 float4 main() : SV_TARGET { return float4(0.55, 0.90, 0.78, 0.72); }
 )";
@@ -1215,6 +1229,7 @@ bool parseFbx(const std::vector<std::filesystem::path>& paths, std::stop_token s
                 CpuBatch batch;
                 batch.textureIndex = findTextureIndex(
                     *scene, mesh->mMaterialIndex, path, textureIndices, parsed.texturePaths);
+                batch.solidColor = DomDownToolPreview::FbxSolidMaterialColor(*scene, mesh->mMaterialIndex);
                 batch.usesAtlasTransform = mesh->HasTextureCoords(1) &&
                     mesh->HasTextureCoords(2);
                 batch.vertices.reserve(mesh->mNumVertices);
@@ -1894,6 +1909,7 @@ bool DomDownToolPreview::Dx12FbxRenderer::draw(SkCanvas& canvas, int width, int 
             batch.source->textureIndex < impl_->state.textures.size() &&
             impl_->state.textures[batch.source->textureIndex];
         constants.textureIndex = hasTexture ? 0 : std::numeric_limits<uint32_t>::max();
+        constants.solidColor = batch.source->solidColor;
         constants.flags = batch.source->usesAtlasTransform ? kAtlasTextureTransformFlag : 0U;
         commandList->SetGraphicsRoot32BitConstants(0, kRootConstantCount, &constants, 0);
         D3D12_GPU_DESCRIPTOR_HANDLE textureHandle =

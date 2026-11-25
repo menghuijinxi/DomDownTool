@@ -43,7 +43,8 @@ namespace
                 180. / std::numbers::pi};
     }
 
-    DownTool::AmapVectorFeature MakeBuilding(double x, double y, uint64_t floors)
+    DownTool::AmapVectorFeature MakeBuilding(
+        double x, double y, uint64_t floors, double halfWidth = 20.)
     {
         DownTool::AmapVectorFeature feature;
         feature.layerName = "building";
@@ -53,7 +54,8 @@ namespace
         feature.geometryParts.emplace_back();
         for (const auto& [dx, dy] :
              std::array<std::pair<double, double>, 5>{
-                 {{-20., -20.}, {20., -20.}, {20., 20.}, {-20., 20.}, {-20., -20.}}})
+                 {{-halfWidth, -halfWidth}, {halfWidth, -halfWidth}, {halfWidth, halfWidth},
+                  {-halfWidth, halfWidth}, {-halfWidth, -halfWidth}}})
         {
             const DownTool::LonLat coordinate =
                 DownTool::GCJ02GoogleDownBase::WGS84ToGCJ02(Wgs84AtMeters(x + dx, y + dy));
@@ -432,6 +434,70 @@ namespace
         return true;
     }
 
+    bool CheckWhiteBuildings(const std::filesystem::path& root)
+    {
+        auto rectangle = MakeBuilding(50., 50., 5);
+        auto& ring = rectangle.geometryParts.front();
+        const auto middle = DownTool::GCJ02GoogleDownBase::WGS84ToGCJ02(Wgs84AtMeters(50., 30.));
+        ring.insert(ring.begin() + 1, {middle.lon, middle.lat});
+        auto courtyard = MakeBuilding(180., 50., 7);
+        courtyard.geometryParts.push_back(MakeBuilding(180., 50., 7, 10.).geometryParts.front());
+        DownTool::AmapVectorDecodedData buildings;
+        buildings.features = {rectangle, courtyard, {}};
+        DownTool::AmapBuildingFbxExportOptions options;
+        options.centerWgs84 = {0., 0.};
+        options.SetBuildingWhiteModel(true);
+        options.SetChunkSizeMeters(100.);
+        options.wallTexturePath = root / "missing-wall";
+        options.roofTexturePath = root / "missing-roof";
+        options.roofTextureMode = DownTool::AmapBuildingFbxRoofTextureMode::Satellite;
+        for (auto shape : {DownTool::FbxPlanetShape::Plane, DownTool::FbxPlanetShape::Sphere})
+        {
+            options.shape = shape;
+            options.outputPath = root /
+                (shape == DownTool::FbxPlanetShape::Plane ? "plane" : "sphere") / "buildings.fbx";
+            const auto result = DownTool::ExportAmapBuildingsToFbx(buildings, options);
+            if (!postprocess_test::Require(result.success && result.buildingCount == 2 &&
+                    result.meshCount == 2 && result.materialCount == 1,
+                    "白模导出失败或没有跨块共用材质：" + result.error))
+            {
+                return false;
+            }
+            Assimp::Importer importer;
+            const aiScene* scene = postprocess_test::ReadFbxScene(importer, options.outputPath);
+            aiColor3D diffuse;
+            if (!postprocess_test::Require(scene && scene->mNumMaterials == 1 &&
+                    scene->mMaterials[0]->Get(AI_MATKEY_COLOR_DIFFUSE, diffuse) == AI_SUCCESS &&
+                    diffuse == aiColor3D(1.f, 1.f, 1.f) &&
+                    scene->mMaterials[0]->GetTextureCount(aiTextureType_DIFFUSE) == 0,
+                    "白模 FBX 应只有一个无贴图的纯白材质"))
+            {
+                return false;
+            }
+            std::set<unsigned int> faceCounts;
+            for (unsigned int i = 0; i < scene->mNumMeshes; ++i)
+            {
+                const aiMesh& mesh = *scene->mMeshes[i];
+                if (!postprocess_test::Require(mesh.mMaterialIndex == 0 &&
+                        !mesh.HasTextureCoords(0) && mesh.HasNormals(), "白模网格属性错误"))
+                {
+                    return false;
+                }
+                faceCounts.insert(mesh.mNumFaces);
+            }
+            if (!postprocess_test::Require(faceCounts == std::set<unsigned int>{10, 24},
+                    "矩形和内院建筑未按简化轮廓生成三角面"))
+            {
+                return false;
+            }
+        }
+        options.outputPath = root / "canceled.fbx";
+        options.cancellationRequested = [] { return true; };
+        const auto result = DownTool::ExportAmapBuildingsToFbx(buildings, options);
+        return postprocess_test::Require(!result.success && !result.error.empty() &&
+            !std::filesystem::exists(options.outputPath), "取消后仍输出了白模");
+    }
+
     bool RunTest()
     {
         const auto root = postprocess_test::MakeTestRoot("building-chunks");
@@ -439,7 +505,8 @@ namespace
         {
             return false;
         }
-        if (!CheckBuildingTextureOrientation(root / "texture-orientation"))
+        if (!CheckWhiteBuildings(root / "white") ||
+            !CheckBuildingTextureOrientation(root / "texture-orientation"))
         {
             return false;
         }

@@ -522,7 +522,11 @@ std::string ComponentSummary(const ExportComponent& component)
                            component.textureSize) +
                (component.GetFbxPerTile() ? " · 每块独立 FBX" : "");
     case ExportComponentKind::BuildingModel:
-        if (component.roofTextureMode == DownTool::AmapBuildingFbxRoofTextureMode::Satellite)
+        if (component.GetBuildingWhiteModel())
+        {
+            return fmt::format("建筑 · {} · 白模", ShapeName(component.shape));
+        }
+        if (component.UsesSatelliteRoof())
         {
             return fmt::format("建筑 · {} · 屋顶引用底板模型",
                                ShapeName(component.shape));
@@ -743,11 +747,12 @@ void DomDownToolPreview::PreviewController::ResetExportComposer(
             building.roofTextureMode = configuration->buildingFbxRoofTextureMode;
             building.atlasImageFormat = configuration->buildingFbxAtlasImageFormat;
             building.layerHeightCentimeters = configuration->buildingLayerHeightCentimeters;
+            building.SetBuildingWhiteModel(configuration->GetBuildingWhiteModel());
             building.SetBuildingChunkSizeMeters(configuration->GetBuildingChunkSizeMeters());
             building.maxWallMaterialsPerBucket = configuration->buildingMaxWallMaterialsPerBucket;
             building.textureRandomSeed = configuration->buildingTextureRandomSeed;
             building.followBaseElevation = configuration->exportTerrainHeight;
-            if (building.roofTextureMode == DownTool::AmapBuildingFbxRoofTextureMode::Satellite)
+            if (building.UsesSatelliteRoof())
             {
                 for (const ExportComponent& component : group.components)
                 {
@@ -1391,14 +1396,32 @@ std::string PanelBodyHtml(
     }
     else if (building)
     {
-        const bool satelliteRoof = component.roofTextureMode ==
-            DownTool::AmapBuildingFbxRoofTextureMode::Satellite;
         html += ShapeRow(component);
         html += fmt::format(
             "<label class=\"export-field-row\"><span>分块边长 (米)</span>"
             "<input id=\"export-act-set-building-chunk-size__{}\" type=\"number\" "
             "min=\"1\" step=\"1\" value=\"{}\"></label>",
             component.id, component.GetBuildingChunkSizeMeters());
+        const bool whiteModel = component.GetBuildingWhiteModel();
+        html += "<div class=\"export-field-row export-building-mode-row\">"
+            "<span>模型模式</span><div class=\"export-segment\">";
+        const std::string modeAction = "export-act-set-building-mode__" + component.id;
+        html += SegmentButton(modeAction + "__textured", "贴图", !whiteModel);
+        html += SegmentButton(modeAction + "__white", "白模", whiteModel);
+        html += "</div></div>";
+        html += fmt::format(
+            "<label class=\"export-field-row\"><span>楼层高度</span>"
+            "<input id=\"export-act-set-layer-height__{}\" type=\"number\" min=\"1\" step=\"1\" value=\"{:.0f}\"></label>",
+            component.id, component.layerHeightCentimeters);
+        html += fmt::format(
+            "<label class=\"export-switch-row\"><span>跟随底板高程</span>"
+            "<input id=\"export-act-toggle-follow-elevation__{}\" class=\"export-switch\" type=\"checkbox\"{}></label>",
+            component.id, component.followBaseElevation ? " checked" : "");
+        if (whiteModel)
+        {
+            return html;
+        }
+        const bool satelliteRoof = component.UsesSatelliteRoof();
         html += "<div class=\"export-field-row export-building-mode-row\">"
             "<span>墙体模式</span><div class=\"export-segment\">";
         html += SegmentButton("export-act-set-wall-mode__" + component.id + "__scattered", "散图",
@@ -1443,10 +1466,6 @@ std::string PanelBodyHtml(
                     component.atlasImageFormat == DownTool::AmapBuildingFbxAtlasImageFormat::Jpg ? "jpg" : "png"));
         }
         html += fmt::format(
-            "<label class=\"export-field-row\"><span>楼层高度</span>"
-            "<input id=\"export-act-set-layer-height__{}\" type=\"number\" min=\"1\" step=\"1\" value=\"{:.0f}\"></label>",
-            component.id, component.layerHeightCentimeters);
-        html += fmt::format(
             "<label class=\"export-field-row\"><span>墙体材质上限</span>"
             "<input id=\"export-act-set-wall-materials__{}\" type=\"number\" min=\"1\" step=\"1\" value=\"{}\"></label>",
             component.id, component.maxWallMaterialsPerBucket);
@@ -1454,10 +1473,6 @@ std::string PanelBodyHtml(
             "<label class=\"export-field-row\"><span>随机种子</span>"
             "<input id=\"export-act-set-seed__{}\" type=\"number\" min=\"0\" step=\"1\" value=\"{}\"></label>",
             component.id, component.textureRandomSeed);
-        html += fmt::format(
-            "<label class=\"export-switch-row\"><span>跟随底板高程</span>"
-            "<input id=\"export-act-toggle-follow-elevation__{}\" class=\"export-switch\" type=\"checkbox\"{}></label>",
-            component.id, component.followBaseElevation ? " checked" : "");
         html += DirectoryField("墙体贴图目录",
             "export-act-set-wall-path__" + component.id,
             "export-act-browse-wall-path__" + component.id,
@@ -2143,6 +2158,13 @@ bool DomDownToolPreview::PreviewController::HandleExportComposerEvent(
             component->roofTexturePath = std::filesystem::u8path(std::string(value));
         }
         refresh = false;
+    }
+    else if (verb == "set-building-mode" && fromClick)
+    {
+        if (ExportComponent* component = findComponent(first))
+        {
+            component->SetBuildingWhiteModel(second == "white");
+        }
     }
     else if (verb == "set-wall-mode" && fromClick)
     {

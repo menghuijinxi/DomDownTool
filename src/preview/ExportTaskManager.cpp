@@ -152,6 +152,10 @@ DownTool::AmapBuildingFbxRoofTextureMode BuildingFbxRoofTextureModeFromValue(
 
 std::string BuildingFbxModeName(const ExportConfiguration& configuration)
 {
+    if (configuration.GetBuildingWhiteModel())
+    {
+        return "建筑 FBX（白模）";
+    }
     return "建筑 FBX（墙体" +
         BuildingFbxTextureModeName(configuration.buildingFbxWallTextureMode) +
         " + 屋顶" +
@@ -197,7 +201,7 @@ DownTool::AmapBuildingFbxAtlasImageFormat BuildingFbxAtlasImageFormatFromValue(
 
 bool UsesSatelliteRoofTexture(const ExportConfiguration& configuration)
 {
-    return configuration.buildingFbxRoofTextureMode ==
+    return !configuration.GetBuildingWhiteModel() && configuration.buildingFbxRoofTextureMode ==
         DownTool::AmapBuildingFbxRoofTextureMode::Satellite;
 }
 
@@ -332,6 +336,7 @@ Json ExportConfigurationToJson(const ExportConfiguration& configuration)
         {"buildingFbxAtlasImageFormat",
          BuildingFbxAtlasImageFormatValue(configuration.buildingFbxAtlasImageFormat)},
         {"buildingLayerHeightCentimeters", configuration.buildingLayerHeightCentimeters},
+        {"buildingWhiteModel", configuration.GetBuildingWhiteModel()},
         {"buildingChunkSizeMeters", configuration.GetBuildingChunkSizeMeters()},
         {"buildingMaxWallMaterialsPerBucket", configuration.buildingMaxWallMaterialsPerBucket},
         {"buildingTextureRandomSeed", configuration.buildingTextureRandomSeed},
@@ -483,6 +488,7 @@ std::optional<ExportConfiguration> ExportConfigurationFromJson(const Json& value
     }
     configuration.buildingLayerHeightCentimeters = GetJsonDouble(
         value, "buildingLayerHeightCentimeters", 45.);
+    configuration.SetBuildingWhiteModel(GetJsonBool(value, "buildingWhiteModel"));
     configuration.SetBuildingChunkSizeMeters(GetJsonDouble(
         value, "buildingChunkSizeMeters", configuration.GetBuildingChunkSizeMeters()));
     configuration.buildingMaxWallMaterialsPerBucket = static_cast<uint32_t>(
@@ -1379,6 +1385,7 @@ bool WriteTaskRecordFile(const std::filesystem::path& outputRoot,
            << DownTool::FbxDistanceLodToJson(configuration.GetDistanceLod()).dump() << "\n"
            << "建筑按高度着色: " << (configuration.colorBuildingsByHeight ? "是" : "否") << "\n"
            << "建筑 FBX: " << (configuration.exportBuildingFbx ? "是" : "否") << "\n"
+           << "建筑 FBX 白模: " << (configuration.GetBuildingWhiteModel() ? "是" : "否") << "\n"
            << "建筑 FBX 墙体贴图模式: "
            << BuildingFbxTextureModeName(configuration.buildingFbxWallTextureMode) << "\n"
            << "建筑 FBX 屋顶贴图模式: "
@@ -1413,6 +1420,12 @@ bool WriteTaskRecordFile(const std::filesystem::path& outputRoot,
                        << "  高度采样率 (米): " << component.elevationSampleMeters << "\n"
                        << "  每块三角面上限（0不限）: "
                        << component.GetTerrainMaximumTriangles() << "\n";
+            }
+            else if (component.kind == ExportComponentKind::BuildingModel)
+            {
+                output << "建筑组件: " << group.name << " [" << component.id << "]\n"
+                       << "  模型模式: " << (component.GetBuildingWhiteModel() ? "白模" : "贴图")
+                       << "\n";
             }
         }
     }
@@ -1544,6 +1557,7 @@ bool ExportBuildingFbxDataToRoot(
     exportOptions.atlasImageFormat = configuration.buildingFbxAtlasImageFormat;
     exportOptions.satelliteRoofTextures = satelliteRoofTextures;
     exportOptions.layerHeightCentimeters = configuration.buildingLayerHeightCentimeters;
+    exportOptions.SetBuildingWhiteModel(configuration.GetBuildingWhiteModel());
     exportOptions.SetChunkSizeMeters(configuration.GetBuildingChunkSizeMeters());
     exportOptions.maxWallMaterialsPerBucket =
         configuration.buildingMaxWallMaterialsPerBucket;
@@ -2328,8 +2342,7 @@ bool DomDownToolPreview::ExportTaskManager::RunExport(
         return false;
     }
     if (configuration.exportBuildingFbx &&
-        configuration.buildingFbxRoofTextureMode ==
-            DownTool::AmapBuildingFbxRoofTextureMode::Satellite &&
+        UsesSatelliteRoofTexture(configuration) &&
         configuration.satelliteSources.empty())
     {
         error = "屋顶卫星图模式需要至少选择一个卫星图来源。";
@@ -2940,6 +2953,7 @@ bool DomDownToolPreview::ExportTaskManager::RunGisExport(
         queuedExport.taskId);
     options.render.buildingLayerHeightCentimeters =
         configuration.buildingLayerHeightCentimeters;
+    options.render.SetBuildingWhiteModel(configuration.GetBuildingWhiteModel());
     options.render.SetBuildingChunkSizeMeters(configuration.GetBuildingChunkSizeMeters());
     options.render.buildingMaxWallMaterialsPerBucket =
         configuration.buildingMaxWallMaterialsPerBucket;

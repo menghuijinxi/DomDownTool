@@ -27,6 +27,7 @@
 #include "include/core/SkTileMode.h"
 #include "include/core/SkVertices.h"
 
+#include "FbxMaterialColor.h"
 #include "preview/SkiaImageCodecs.h"
 
 namespace
@@ -198,6 +199,7 @@ bool DomDownToolPreview::FbxPreviewRenderer::load(
                 }
                 const uint32_t textureIndex = loadMaterialTexture(
                     scene, mesh->mMaterialIndex, path);
+                const SkColor solidColor = FbxSolidMaterialColor(*scene, mesh->mMaterialIndex);
                 const bool hasTextureCoordinates = mesh->HasTextureCoords(0);
                 const std::size_t vertexOffset = vertices_.size();
                 for (unsigned int vertexIndex = 0; vertexIndex < mesh->mNumVertices;
@@ -222,7 +224,7 @@ bool DomDownToolPreview::FbxPreviewRenderer::load(
                         {static_cast<uint32_t>(vertexOffset + face.mIndices[0]),
                          static_cast<uint32_t>(vertexOffset + face.mIndices[1]),
                          static_cast<uint32_t>(vertexOffset + face.mIndices[2])},
-                        textureIndex});
+                        textureIndex, solidColor});
                 }
                 loadedAny = true;
             }
@@ -416,10 +418,18 @@ void DomDownToolPreview::FbxPreviewRenderer::draw(
             const float light = std::clamp(0.55F + (cross > 0.F ? 0.22F : 0.F) -
                                                item.depth / modelScale_ * 0.08F,
                                            0.32F, 0.9F);
-            fillPaint.setColor(SkColorSetARGB(235,
-                                              static_cast<U8CPU>(50.F + 90.F * light),
-                                              static_cast<U8CPU>(115.F + 100.F * light),
-                                              static_cast<U8CPU>(105.F + 85.F * light)));
+            if (triangle.solidColor != SK_ColorTRANSPARENT)
+            {
+                const SkColor4f color = SkColor4f::FromColor(triangle.solidColor);
+                fillPaint.setColor4f({color.fR * light, color.fG * light, color.fB * light, 1.f});
+            }
+            else
+            {
+                fillPaint.setColor(SkColorSetARGB(235,
+                                                  static_cast<U8CPU>(50.F + 90.F * light),
+                                                  static_cast<U8CPU>(115.F + 100.F * light),
+                                                  static_cast<U8CPU>(105.F + 85.F * light)));
+            }
             canvas.drawPath(path, fillPaint);
         }
         if (drawWireframe)

@@ -12,6 +12,7 @@
 #include "include/core/SkCanvas.h"
 #include "include/core/SkColor.h"
 
+#include "AmapBuildingFbxExporter.h"
 #include "PostProcessTestSupport.h"
 #include "preview/Dx12FbxRenderer.h"
 #include "preview/FbxPreviewRenderer.h"
@@ -58,6 +59,43 @@ bool drawMode(DomDownToolPreview::FbxPreviewRenderer& renderer,
     renderer.setMode(mode);
     renderer.draw(canvas, bitmap.width(), bitmap.height(), 1.F);
     return hasOpaquePixel(bitmap);
+}
+
+bool checkWhiteBuildingPreview(const std::filesystem::path& root, SkBitmap& bitmap)
+{
+    DownTool::AmapVectorFeature building;
+    building.geometryType = DownTool::AmapVectorGeometryType::Polygon;
+    building.hasHeight = true;
+    building.height = 2;
+    building.geometryParts = {{{0., 0.}, {.001, 0.}, {.001, .001}, {0., .001}}};
+    DownTool::AmapVectorDecodedData buildings;
+    buildings.features = {building};
+    DownTool::AmapBuildingFbxExportOptions options;
+    options.centerWgs84 = {0., 0.};
+    options.outputPath = root / "white.fbx";
+    options.SetBuildingWhiteModel(true);
+    const auto result = DownTool::ExportAmapBuildingsToFbx(buildings, options);
+    DomDownToolPreview::FbxPreviewRenderer renderer;
+    std::string error;
+    if (!postprocess_test::Require(result.success && renderer.load({options.outputPath}, error) &&
+            drawMode(renderer, DomDownToolPreview::FbxPreviewMode::Textured, bitmap),
+            "无法预览白模：" + result.error + error))
+    {
+        return false;
+    }
+    for (int y = 0; y < bitmap.height(); ++y)
+    {
+        for (int x = 0; x < bitmap.width(); ++x)
+        {
+            const SkColor color = bitmap.getColor(x, y);
+            if (SkColorGetA(color) == 255 && SkColorGetR(color) > 100 &&
+                SkColorGetR(color) == SkColorGetG(color) && SkColorGetG(color) == SkColorGetB(color))
+            {
+                return true;
+            }
+        }
+    }
+    return postprocess_test::Require(false, "白模表面未使用纯白材质绘制");
 }
 
 DomDownToolPreview::FbxPreviewLoadStatus waitForAsyncLoad(
@@ -122,7 +160,8 @@ bool runTest()
     {
         return false;
     }
-    if (!drawMode(renderer, DomDownToolPreview::FbxPreviewMode::Textured, bitmap) ||
+    if (!checkWhiteBuildingPreview(testRoot, bitmap) ||
+        !drawMode(renderer, DomDownToolPreview::FbxPreviewMode::Textured, bitmap) ||
         !hasMagentaTexturePixel(bitmap) ||
         !drawMode(renderer, DomDownToolPreview::FbxPreviewMode::Wireframe, bitmap) ||
         !drawMode(renderer, DomDownToolPreview::FbxPreviewMode::TexturedWireframe, bitmap))

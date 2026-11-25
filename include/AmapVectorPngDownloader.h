@@ -125,6 +125,8 @@ namespace DownTool
         // 只适合合并大图；XYZ 瓦片按层级逐级查看，应保持原大小。
         bool GetFitAdministrativeLabelsToImage() const { return fitAdministrativeLabelsToImage_; }
         void SetFitAdministrativeLabelsToImage(bool value) { fitAdministrativeLabelsToImage_ = value; }
+        bool GetBuildingWhiteModel() const { return buildingWhiteModel_; }
+        void SetBuildingWhiteModel(bool value) { buildingWhiteModel_ = value; }
         double GetBuildingChunkSizeMeters() const { return buildingChunkSizeMeters_; }
         void SetBuildingChunkSizeMeters(double value) { buildingChunkSizeMeters_ = value; }
         // 不画沿线名称的“图源 + 类别”。默认为空，所有道路、铁路、河流名称都画。
@@ -140,6 +142,7 @@ namespace DownTool
         }
 
     protected:
+        bool buildingWhiteModel_ = false;
         double buildingChunkSizeMeters_ = 2200.;
         std::set<std::pair<VectorDataSource, AmapVectorRenderCategory>> hiddenLineLabels_;
         std::map<VectorDataSource, double> administrativeLabelScales_;

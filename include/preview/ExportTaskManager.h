@@ -186,8 +186,15 @@ struct ExportComponent
     void SetFbxPerTile(bool value) { fbxPerTile_ = value; }
     const DownTool::FbxDistanceLod& GetDistanceLod() const { return distanceLod_; }
     void SetDistanceLod(const DownTool::FbxDistanceLod& value) { distanceLod_ = value; }
+    bool GetBuildingWhiteModel() const { return buildingWhiteModel_; }
+    void SetBuildingWhiteModel(bool value) { buildingWhiteModel_ = value; }
     double GetBuildingChunkSizeMeters() const { return buildingChunkSizeMeters_; }
     void SetBuildingChunkSizeMeters(double value) { buildingChunkSizeMeters_ = value; }
+    bool UsesSatelliteRoof() const
+    {
+        return !buildingWhiteModel_ &&
+            roofTextureMode == DownTool::AmapBuildingFbxRoofTextureMode::Satellite;
+    }
     double GetCesiumErrorMeters() const { return cesiumErrorMeters_; }
     void SetCesiumErrorMeters(double value) { cesiumErrorMeters_ = value; }
     uint32_t GetCesiumLodLevels() const { return cesiumLodLevels_; }
@@ -203,6 +210,7 @@ protected:
     uint32_t terrainMaximumTriangles_ = 0;
     bool fbxPerTile_ = false;
     DownTool::FbxDistanceLod distanceLod_;
+    bool buildingWhiteModel_ = false;
     double buildingChunkSizeMeters_ = 2200.;
     double cesiumErrorMeters_ = 1.;
     uint32_t cesiumLodLevels_ = 4;
@@ -275,6 +283,8 @@ struct ExportConfiguration
     void SetFbxPerTile(bool value) { fbxPerTile_ = value; }
     const DownTool::FbxDistanceLod& GetDistanceLod() const { return distanceLod_; }
     void SetDistanceLod(const DownTool::FbxDistanceLod& value) { distanceLod_ = value; }
+    bool GetBuildingWhiteModel() const { return buildingWhiteModel_; }
+    void SetBuildingWhiteModel(bool value) { buildingWhiteModel_ = value; }
     double GetBuildingChunkSizeMeters() const { return buildingChunkSizeMeters_; }
     void SetBuildingChunkSizeMeters(double value) { buildingChunkSizeMeters_ = value; }
     const std::vector<ExportSourceEntry>& GetExecutionVectorSources() const
@@ -291,6 +301,7 @@ protected:
     uint32_t terrainMaximumTriangles_ = 0;
     bool fbxPerTile_ = false;
     DownTool::FbxDistanceLod distanceLod_;
+    bool buildingWhiteModel_ = false;
     double buildingChunkSizeMeters_ = 2200.;
     // 仅当前组件执行使用；持久化使用 groups 中的 sources。
     std::vector<ExportSourceEntry> executionVectorSources_;

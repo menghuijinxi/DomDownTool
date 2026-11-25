@@ -459,6 +459,7 @@ bool DownTool::ExportCesiumBuildings(
             return false;
         }
         auto selectionOptions = base;
+        selectionOptions.SetBuildingWhiteModel(false);
         selectionOptions.wallTextureMode = AmapBuildingFbxTextureMode::Scattered;
         selectionOptions.roofTextureMode = AmapBuildingFbxRoofTextureMode::Scattered;
         selectionOptions.cancellationRequested = options.GetCancellation();
@@ -492,12 +493,10 @@ bool DownTool::ExportCesiumBuildings(
                 std::to_string(tile.level) /
                 (std::to_string(tile.x) + "_" + std::to_string(tile.y));
             std::filesystem::create_directories(directory);
-            auto settings = base;
+            auto settings = selectionOptions;
             settings.outputPath = directory / "model.glb";
             settings.shape = FbxPlanetShape::Plane;
             settings.SetChunkSizeMeters(rootSize * 1000000.);
-            settings.wallTextureMode = AmapBuildingFbxTextureMode::Scattered;
-            settings.roofTextureMode = AmapBuildingFbxRoofTextureMode::Scattered;
             AmapBuildingTextureSelections tileSelections;
             tileSelections.reserve(source.sourceIndices.size());
             for (const size_t index : source.sourceIndices)

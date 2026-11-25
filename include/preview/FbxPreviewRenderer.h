@@ -6,6 +6,7 @@
 #include <string>
 #include <vector>
 
+#include "include/core/SkColor.h"
 #include "include/core/SkImage.h"
 
 class SkCanvas;
@@ -75,6 +76,7 @@ class FbxPreviewRenderer
     {
         std::array<uint32_t, 3> indices{};
         uint32_t textureIndex = 0;
+        SkColor solidColor = SK_ColorTRANSPARENT;
     };
 
     struct Texture

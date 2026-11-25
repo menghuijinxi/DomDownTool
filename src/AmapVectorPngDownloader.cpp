@@ -1231,6 +1231,7 @@ DownTool::AmapVectorPngRenderResult DownTool::AmapVectorPngDownloader::Render(
                 scaledOptions.buildingFbxSatelliteRoofTextures;
             buildingFbxOptions.layerHeightCentimeters =
                 scaledOptions.buildingLayerHeightCentimeters;
+            buildingFbxOptions.SetBuildingWhiteModel(scaledOptions.GetBuildingWhiteModel());
             buildingFbxOptions.SetChunkSizeMeters(scaledOptions.GetBuildingChunkSizeMeters());
             buildingFbxOptions.textureUnitLayer = scaledOptions.buildingTextureUnitLayer;
             buildingFbxOptions.textureUnitPixelSize =

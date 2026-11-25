@@ -258,6 +258,18 @@ bool setExportBuildingPanelFixture(skui::Runtime& runtime)
         "<label class=\"export-field-row\"><span>分块边长 (米)</span>"
         "<input id=\"export-act-set-building-chunk-size__c-building\" type=\"number\" "
         "min=\"1\" step=\"1\" value=\"2200\"></label>"
+        "<div class=\"export-field-row export-building-mode-row\"><span>模型模式</span>"
+        "<div class=\"export-segment\">"
+        "<button id=\"export-act-set-building-mode__c-building__textured\" "
+        "class=\"export-segment-button is-active\" type=\"button\" "
+        "data-action=\"export-composer\">贴图</button>"
+        "<button id=\"export-act-set-building-mode__c-building__white\" "
+        "class=\"export-segment-button\" type=\"button\" "
+        "data-action=\"export-composer\">白模</button></div></div>"
+        "<label class=\"export-field-row\"><span>楼层高度</span>"
+        "<input type=\"number\" value=\"45\"></label>"
+        "<label class=\"export-switch-row\"><span>跟随底板高程</span>"
+        "<input class=\"export-switch\" type=\"checkbox\"></label>"
         "<div class=\"export-field-row export-building-mode-row\"><span>墙体模式</span>"
         "<div class=\"export-segment\">"
         "<button id=\"export-act-set-wall-mode__c-building__scattered\" "
@@ -280,14 +292,10 @@ bool setExportBuildingPanelFixture(skui::Runtime& runtime)
         "<label class=\"export-field-row\"><span>合并格式</span>"
         "<select class=\"export-select\"><option>PNG</option>"
         "<option selected>JPG</option></select></label>"
-        "<label class=\"export-field-row\"><span>楼层高度</span>"
-        "<input type=\"number\" value=\"45\"></label>"
         "<label class=\"export-field-row\"><span>墙体材质上限</span>"
         "<input type=\"number\" value=\"1\"></label>"
         "<label class=\"export-field-row\"><span>随机种子</span>"
         "<input type=\"number\" value=\"0\"></label>"
-        "<label class=\"export-switch-row\"><span>跟随底板高程</span>"
-        "<input class=\"export-switch\" type=\"checkbox\"></label>"
         "<div class=\"export-field-row export-directory-row\">"
         "<span>墙体贴图目录</span><div class=\"export-directory-control\">"
         "<input id=\"export-act-set-wall-path__c-building\" type=\"text\" "
@@ -1782,6 +1790,14 @@ bool runTest()
         {
             return false;
         }
+    }
+    lastClickId.clear();
+    sendMouse(runtime, skui::EventType::MouseDown, 1302.F, 585.F);
+    sendMouse(runtime, skui::EventType::MouseUp, 1302.F, 585.F);
+    if (!postprocess_test::Require(lastClickId == "export-act-set-building-mode__c-building__white",
+                                   "无法点击建筑白模按钮：" + lastClickId))
+    {
+        return false;
     }
     if (!postprocess_test::Require(
             runtime.setScrollOffsetById("export-panel-body", 0.F,

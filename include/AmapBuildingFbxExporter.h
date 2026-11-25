@@ -87,6 +87,8 @@ namespace DownTool
         std::function<std::optional<double>(const LonLat&)> elevationSampler;
         std::function<bool()> cancellationRequested;
 
+        bool GetBuildingWhiteModel() const { return buildingWhiteModel_; }
+        void SetBuildingWhiteModel(bool value) { buildingWhiteModel_ = value; }
         double GetChunkSizeMeters() const { return chunkSizeMeters_; }
         void SetChunkSizeMeters(double value) { chunkSizeMeters_ = value; }
         const AmapBuildingTextureSelections& GetTextureSelections() const
@@ -99,6 +101,7 @@ namespace DownTool
         }
 
     protected:
+        bool buildingWhiteModel_ = false;
         double chunkSizeMeters_ = 2200.;
         AmapBuildingTextureSelections textureSelections_;
     };
