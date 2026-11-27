@@ -1,4 +1,4 @@
-﻿# CMakeList.txt: DomDownTool 的 CMake 项目，在此处包括源代码并定义
+# CMakeList.txt: DomDownTool 的 CMake 项目，在此处包括源代码并定义
 # 项目特定的逻辑。
 #
 cmake_minimum_required (VERSION 3.24)
@@ -182,6 +182,10 @@ target_link_libraries(DomDownTool PRIVATE DomDownToolCore)
 add_executable(AmapGisDownload ${CMAKE_CURRENT_SOURCE_DIR}/src/amap_gis_main.cpp)
 target_link_libraries(AmapGisDownload PRIVATE DomDownToolCore)
 
+add_executable(SceneSatellite src/cli/scene_satellite.cpp)
+target_link_libraries(SceneSatellite PRIVATE DomDownToolCore)
+target_compile_features(SceneSatellite PRIVATE cxx_std_20)
+
 if (CMAKE_VERSION VERSION_GREATER 3.12)
   set_property(TARGET DomDownToolCore PROPERTY CXX_STANDARD 20)
   set_property(TARGET DomDownTool PROPERTY CXX_STANDARD 20)
@@ -281,7 +285,7 @@ endif()
 
 # KTX 静态库也需要随发行文件保留其第三方许可证。
 if(EXISTS "${Ktx_DIR}/copyright")
-  foreach(target_name DomDownTool AmapGisDownload DomDownToolPreview)
+  foreach(target_name DomDownTool AmapGisDownload SceneSatellite DomDownToolPreview)
     if(TARGET ${target_name})
       add_custom_command(TARGET ${target_name} POST_BUILD
         COMMAND "${CMAKE_COMMAND}" -E make_directory
@@ -298,7 +302,7 @@ if(EXISTS "${Ktx_DIR}/copyright")
 endif()
 
 if(EXISTS "${polyclipping_DIR}/copyright")
-  foreach(target_name IN ITEMS DomDownTool AmapGisDownload DomDownToolPreview)
+  foreach(target_name IN ITEMS DomDownTool AmapGisDownload SceneSatellite DomDownToolPreview)
     if(TARGET ${target_name})
       add_custom_command(TARGET ${target_name} POST_BUILD
         COMMAND "${CMAKE_COMMAND}" -E make_directory
@@ -312,7 +316,7 @@ if(EXISTS "${polyclipping_DIR}/copyright")
 endif()
 
 if(EXISTS "${shapelib_DIR}/copyright")
-  foreach(target_name IN ITEMS DomDownTool AmapGisDownload DomDownToolPreview)
+  foreach(target_name IN ITEMS DomDownTool AmapGisDownload SceneSatellite DomDownToolPreview)
     if(TARGET ${target_name})
       add_custom_command(TARGET ${target_name} POST_BUILD
         COMMAND "${CMAKE_COMMAND}" -E make_directory
@@ -344,6 +348,7 @@ if(MSVC)
 
     add_static_msvc_runtime_test(DomDownTool)
     add_static_msvc_runtime_test(AmapGisDownload)
+    add_static_msvc_runtime_test(SceneSatellite)
     if(DOMDOWNTOOL_BUILD_PREVIEW)
       add_static_msvc_runtime_test(DomDownToolPreview)
     endif()
@@ -373,6 +378,8 @@ set_tests_properties(
     SatelliteDownloadInvalidMergedFormatTest
     PROPERTIES WILL_FAIL TRUE)
 
+add_test(NAME SceneSatelliteHelp COMMAND SceneSatellite --help)
+add_test(NAME SceneSatelliteOrigin COMMAND SceneSatellite --center-lon 116.4 --center-lat 39.9 --locate)
 add_test(NAME AmapGisDownloadHelpTest COMMAND AmapGisDownload --help)
 add_test(NAME AmapGisDownloadInvalidTypeTest COMMAND AmapGisDownload --types ocean)
 add_test(NAME AmapGisDownloadInvalidConcurrencyTest

@@ -5452,8 +5452,7 @@ std::string DownTool::DownToolBase::MakeUri(const Tile& tile)
 	auto y = fmt::arg("y", yValue);
 	auto z = fmt::arg("z", zValue);
 	auto s = fmt::arg("s", sValue);
-	fmt::format_args args = fmt::make_format_args(x, y, z, s);
-	return fmt::vformat(UrlTemplate, args);
+	return fmt::vformat(UrlTemplate, fmt::make_format_args(x, y, z, s));
 }
 
 DownTool::TileHttpRequest DownTool::DownToolBase::BuildTileHttpRequest(const Tile& tile)
