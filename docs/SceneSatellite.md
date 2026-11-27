@@ -2,6 +2,8 @@
 
 构建目标为 `SceneSatellite`。把控制台程序放在 DomDownTool 的缓存目录旁，或用 `--cache` 指定单一图源的原生 XYZ 缓存。默认图源为 Google，默认层级 22。支持 `--source amap`。
 
+加上 `--download-gis all` 即按同一目标点和半径下载高德、腾讯、百度的建筑 GIS，输出原图、标注图和 JSON。也可用 `--download-gis tencent` 仅取一个来源。原始矢量缓存根目录默认使用卫星缓存的父目录，必要时以 `--gis-cache` 指定 DomDownTool 的 cache 根目录。离线时使用已经导出的 GeoJSON。
+
 ```powershell
 .\SceneSatellite.exe --record "转换记录-1793167960334-1.txt" --x-cm -36900 --y-cm -20800 --radius-m 40 --zoom 22 --cache "D:\地图缓存\Google地图" --out "D:\测绘\院落.png"
 .\SceneSatellite.exe --center-lon 116.418221 --center-lat 39.889013 --x-cm 10000 --y-cm 0 --locate

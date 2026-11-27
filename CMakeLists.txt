@@ -380,6 +380,11 @@ set_tests_properties(
 
 add_test(NAME SceneSatelliteHelp COMMAND SceneSatellite --help)
 add_test(NAME SceneSatelliteOrigin COMMAND SceneSatellite --center-lon 116.4 --center-lat 39.9 --locate)
+find_package(Python3 QUIET COMPONENTS Interpreter)
+if(Python3_Interpreter_FOUND)
+  add_test(NAME SceneSatelliteNativeCrop COMMAND ${Python3_EXECUTABLE}
+    ${CMAKE_CURRENT_SOURCE_DIR}/tests/scene_satellite_cli.py $<TARGET_FILE:SceneSatellite>)
+endif()
 add_test(NAME AmapGisDownloadHelpTest COMMAND AmapGisDownload --help)
 add_test(NAME AmapGisDownloadInvalidTypeTest COMMAND AmapGisDownload --types ocean)
 add_test(NAME AmapGisDownloadInvalidConcurrencyTest

@@ -15,7 +15,8 @@ struct Overlay
     nlohmann::json features = nlohmann::json::array();
 };
 
-Overlay Draw(const cv::Mat& original,
-    const std::map<std::string,std::filesystem::path>& sources,
-    const std::function<cv::Point2d(const DownTool::LonLat&)>& toPixel);
-}
+Overlay Draw(const cv::Mat &original, const std::map<std::string, std::filesystem::path> &sources,
+             const std::function<cv::Point2d(const DownTool::LonLat &)> &toPixel);
+void Download(const std::string &provider, const DownTool::LonLat &center, double radius,
+              const std::filesystem::path &cache, const std::filesystem::path &geojson);
+} // namespace scene_gis
