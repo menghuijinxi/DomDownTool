@@ -61,6 +61,35 @@ bool VerifyUnsupportedPrj(const std::filesystem::path& path)
     return true;
 }
 
+#ifdef _WIN32
+bool VerifyAnsi2312Preview(const std::filesystem::path& path)
+{
+    if (!Require(shapefile_test::WriteFixture(path, SHPT_POINT, shapefile_test::DbfEncoding::Ansi2312),
+                 "创建 ANSI 2312 点图层失败"))
+    {
+        return false;
+    }
+    ShapefileInfo info;
+    std::string error;
+    if (!Wgs84ShapefileReader::Inspect(path, info, error))
+    {
+        return Require(false, error);
+    }
+    ShapefileImportOptions source;
+    source.SetPath(path);
+    AmapVectorDecodedData decoded;
+    if (!Wgs84ShapefileReader::Read(source, decoded, error))
+    {
+        return Require(false, error);
+    }
+    return Require(info.GetNumericFields() == std::vector<std::string>{"高度"} &&
+                       decoded.features.size() == 2 && !decoded.features.front().names.empty() &&
+                       decoded.features.front().names.front().text == "中文建筑" &&
+                       decoded.features.front().GetSourceProperties()["owner"] == "业主甲",
+                   "ANSI 2312 图层的中文字段名或属性值错误");
+}
+#endif
+
 bool RunTest()
 {
     const auto root = postprocess_test::MakeTestRoot("shapefile-import");
@@ -68,6 +97,12 @@ bool RunTest()
     {
         return false;
     }
+#ifdef _WIN32
+    if (!VerifyAnsi2312Preview(root / "ansi2312.shp"))
+    {
+        return false;
+    }
+#endif
     const auto path = root / std::filesystem::u8path("中文目录/本地建筑.shp");
     if (!Require(shapefile_test::WriteFixture(path), "创建独立 SHP fixture 失败"))
     {

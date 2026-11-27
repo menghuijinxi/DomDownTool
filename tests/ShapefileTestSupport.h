@@ -20,7 +20,10 @@ inline void WriteText(const std::filesystem::path& path, const std::string& text
     output << text;
 }
 
-inline bool WriteFixture(const std::filesystem::path& path, int shapeType = SHPT_POLYGON)
+enum class DbfEncoding { Utf8, Ansi2312 };
+
+inline bool WriteFixture(const std::filesystem::path& path, int shapeType = SHPT_POLYGON,
+                         DbfEncoding encoding = DbfEncoding::Utf8)
 {
     using Shapes = std::unique_ptr<std::remove_pointer_t<SHPHandle>, decltype(&SHPClose)>;
     using Attributes = std::unique_ptr<std::remove_pointer_t<DBFHandle>, decltype(&DBFClose)>;
@@ -36,9 +39,15 @@ inline bool WriteFixture(const std::filesystem::path& path, int shapeType = SHPT
     Shapes shapes(SHPCreateLL(textPath.c_str(), shapeType, &hooks), &SHPClose);
     auto cpg = path;
     cpg.replace_extension(".cpg");
-    WriteText(cpg, "UTF-8");
-    Attributes attributes(DBFCreateLL(textPath.c_str(), "UTF-8", &hooks), &DBFClose);
-    if (!shapes || !attributes || DBFAddField(attributes.get(), "height_m", FTDouble, 20, 3) < 0 ||
+    const bool ansi2312 = encoding == DbfEncoding::Ansi2312;
+    const char* codePage = ansi2312 ? "ANSI 2312" : "UTF-8";
+    // 明确写入 GB2312 字节，避免夹具依赖当前系统代码页。
+    const char* heightField = ansi2312 ? "\xB8\xDF\xB6\xC8" : "height_m";
+    const char* name = ansi2312 ? "\xD6\xD0\xCE\xC4\xBD\xA8\xD6\xFE" : "中文建筑";
+    const char* owner = ansi2312 ? "\xD2\xB5\xD6\xF7\xBC\xD7" : "业主甲";
+    WriteText(cpg, codePage);
+    Attributes attributes(DBFCreateLL(textPath.c_str(), codePage, &hooks), &DBFClose);
+    if (!shapes || !attributes || DBFAddField(attributes.get(), heightField, FTDouble, 20, 3) < 0 ||
         DBFAddField(attributes.get(), "name", FTString, 120, 0) < 0 ||
         DBFAddField(attributes.get(), "owner", FTString, 120, 0) < 0 ||
         DBFAddField(attributes.get(), "uid", FTString, 20, 0) < 0)
@@ -63,8 +72,8 @@ inline bool WriteFixture(const std::filesystem::path& path, int shapeType = SHPT
                       &SHPDestroyObject);
         if (!object || SHPWriteObject(shapes.get(), -1, object.get()) != record ||
             !DBFWriteDoubleAttribute(attributes.get(), record, 0, 12.345 + record) ||
-            !DBFWriteStringAttribute(attributes.get(), record, 1, "中文建筑") ||
-            !DBFWriteStringAttribute(attributes.get(), record, 2, "业主甲") ||
+            !DBFWriteStringAttribute(attributes.get(), record, 1, name) ||
+            !DBFWriteStringAttribute(attributes.get(), record, 2, owner) ||
             !DBFWriteStringAttribute(attributes.get(), record, 3, "18446744073709551615"))
         {
             return false;

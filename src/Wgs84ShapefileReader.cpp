@@ -477,7 +477,8 @@ std::optional<unsigned> TextCodePage(DBFHandle attributes, std::string& error)
     {
         return 65001;
     }
-    if (encoding == "gbk" || encoding == "gb2312" || encoding == "936" || encoding == "ldid/77")
+    if (encoding == "gbk" || encoding == "gb2312" || encoding == "ansi2312" ||
+        encoding == "936" || encoding == "ldid/77")
     {
         return 936;
     }
