@@ -1,5 +1,6 @@
 #include "GoogleDown.h"
 #include "GaoDeDown.h"
+#include "scene_gis.h"
 #include <GeographicLib/LocalCartesian.hpp>
 #include <nlohmann/json.hpp>
 #include <opencv2/imgcodecs.hpp>
@@ -25,12 +26,15 @@ const char* usage =
     "SceneSatellite (--record export.txt | --center-lon LON --center-lat LAT) "
     "[--x-cm EAST --y-cm SOUTH] [--radius-m R] [--zoom 22] "
     "[--source google|amap] [--cache NATIVE_SOURCE_DIR] "
-    "(--out satellite.png | --locate) [--offline]\n";
+    "(--out satellite.png | --locate) [--offline] [--gis-amap file.geojson] "
+    "[--gis-tencent file.geojson] [--gis-baidu file.geojson] "
+    "[--image-east-m M --image-south-m M]\n";
 
 Options Parse(const std::vector<std::string>& args)
 {
     const std::set<std::string> values{"--record","--center-lon","--center-lat","--x-cm","--y-cm",
-        "--zoom","--radius-m","--source","--cache","--out"};
+        "--zoom","--radius-m","--source","--cache","--out","--gis-amap","--gis-tencent",
+        "--gis-baidu","--image-east-m","--image-south-m"};
     Options opts;
     for (size_t i = 0; i < args.size(); ++i)
     {
@@ -78,19 +82,24 @@ cv::Mat ReadTile(const fs::path& p)
     return tile.size() == cv::Size(256,256) ? tile : cv::Mat{};
 }
 
-void Publish(const fs::path& out,const cv::Mat& image,const json& metadata)
+void Publish(const fs::path& out,const cv::Mat& image,const json& metadata,
+    const scene_gis::Overlay& overlay)
 {
     if (out.extension() != ".png") throw std::runtime_error("--out requires a .png path");
     auto side = out;
     side.replace_extension(".json");
+    auto annotated = out;
+    annotated.replace_extension(".gis.png");
     auto stage = out;
     stage += ".partial";
     if (out.has_parent_path()) fs::create_directories(out.parent_path());
     if (!fs::create_directory(stage)) throw std::runtime_error("Output is already in progress");
     bool publishedSide = false;
+    bool publishedOverlay = false;
     try
     {
-        if (fs::exists(out) || fs::exists(side)) throw std::runtime_error("Output already exists");
+        if (fs::exists(out) || fs::exists(side) || (!overlay.image.empty() && fs::exists(annotated)))
+            throw std::runtime_error("Output already exists");
         std::vector<unsigned char> encoded;
         if (!cv::imencode(".png",image,encoded)) throw std::runtime_error("PNG encode failed");
         std::ofstream png(stage/"image",std::ios::binary);
@@ -101,6 +110,17 @@ void Publish(const fs::path& out,const cv::Mat& image,const json& metadata)
         record.exceptions(std::ios::badbit | std::ios::failbit);
         record << metadata.dump(2) << '\n';
         record.close();
+        if (!overlay.image.empty())
+        {
+            encoded.clear();
+            if (!cv::imencode(".png",overlay.image,encoded)) throw std::runtime_error("GIS PNG encode failed");
+            std::ofstream gis(stage/"overlay",std::ios::binary);
+            gis.exceptions(std::ios::badbit | std::ios::failbit);
+            gis.write(reinterpret_cast<const char*>(encoded.data()),encoded.size());
+            gis.close();
+            fs::rename(stage/"overlay",annotated);
+            publishedOverlay = true;
+        }
         fs::rename(stage/"metadata",side);
         publishedSide = true;
         fs::rename(stage/"image",out);
@@ -108,6 +128,7 @@ void Publish(const fs::path& out,const cv::Mat& image,const json& metadata)
     catch (...)
     {
         if (publishedSide) fs::remove(side);
+        if (publishedOverlay) fs::remove(annotated);
         fs::remove_all(stage);
         throw;
     }
@@ -123,6 +144,7 @@ int Run(const std::vector<std::string>& args,const fs::path& binary)
         return o.contains(k) ? Number(o.at(k)) : fallback;
     };
     double x = value("--x-cm",0)/100, y = value("--y-cm",0)/100;
+    const double shiftX=value("--image-east-m",0),shiftY=value("--image-south-m",0);
     const double radius = value("--radius-m",40), z = value("--zoom",22);
     if (std::abs(origin.lon)>180 || std::abs(origin.lat)>85 || radius<=0 ||
         z<1 || z>22 || z!=std::floor(z)) throw std::runtime_error("Invalid origin, radius or zoom");
@@ -147,7 +169,8 @@ int Run(const std::vector<std::string>& args,const fs::path& binary)
         return cv::Point2d(tile.X*256.0+px,tile.Y*256.0+py);
     };
     json meta = {{"source",sourceName},{"zoom",zoom},{"origin_wgs84",{origin.lon,origin.lat}},
-        {"center_wgs84",{center.lon,center.lat}},{"ue_center_m",{x,y}},{"radius_m",radius}};
+        {"center_wgs84",{center.lon,center.lat}},{"ue_center_m",{x,y}},{"radius_m",radius},
+        {"image_offset_east_south_m",{shiftX,shiftY}}};
     std::array<cv::Point2d,4> pixels;
     const std::array<cv::Point2d,4> signs{{{-1,-1},{1,-1},{1,1},{-1,1}}};
     int left=INT_MAX,top=INT_MAX,right=0,bottom=0;
@@ -155,7 +178,7 @@ int Run(const std::vector<std::string>& args,const fs::path& binary)
     {
         const auto east=x+signs[i].x*radius,south=y+signs[i].y*radius;
         const auto geo=wgs(east,south);
-        const auto p=project(geo); pixels[i]=p;
+        const auto p=project(wgs(east+shiftX,south+shiftY)); pixels[i]=p;
         left=std::min(left,static_cast<int>(std::floor(p.x)));
         top=std::min(top,static_cast<int>(std::floor(p.y)));
         right=std::max(right,static_cast<int>(std::ceil(p.x))+1);
@@ -194,7 +217,7 @@ int Run(const std::vector<std::string>& args,const fs::path& binary)
             if (!copy(tx,ty)) missing.emplace_back(tx,ty);
     if (!missing.empty() && !o.contains("--offline"))
     {
-        source->SetCenterLonLat(center);
+        source->SetCenterLonLat(wgs(x+shiftX,y+shiftY));
         source->SetRadius(radius*1.5+1);
         source->SetMaxDownQueue(12);
         source->StartDown();
@@ -204,7 +227,20 @@ int Run(const std::vector<std::string>& args,const fs::path& binary)
         if (!copy(p.x,p.y)) throw std::runtime_error("Missing native tile: "+std::to_string(zoom)+"/"+
             std::to_string(p.x)+"/"+std::to_string(p.y));
     meta["native_tiles"] = ((right-1)/256-left/256+1)*((bottom-1)/256-top/256+1);
-    Publish(fs::u8path(o.at("--out")),image,meta);
+    std::map<std::string,fs::path> layers;
+    for (const std::string name : {"amap","tencent","baidu"})
+        if (o.contains("--gis-"+name)) layers[name]=fs::u8path(o.at("--gis-"+name));
+    scene_gis::Overlay overlay;
+    if (!layers.empty())
+    {
+        overlay=scene_gis::Draw(image,layers,[&](const LonLat& geo) {
+            double east,north,up;
+            frame.Forward(geo.lat,geo.lon,0,east,north,up);
+            return project(wgs(east+shiftX,-north+shiftY))-cv::Point2d(left,top);
+        });
+        meta["building_features"]=overlay.features;
+    }
+    Publish(fs::u8path(o.at("--out")),image,meta,overlay);
     return 0;
 }
 }

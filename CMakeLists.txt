@@ -182,7 +182,7 @@ target_link_libraries(DomDownTool PRIVATE DomDownToolCore)
 add_executable(AmapGisDownload ${CMAKE_CURRENT_SOURCE_DIR}/src/amap_gis_main.cpp)
 target_link_libraries(AmapGisDownload PRIVATE DomDownToolCore)
 
-add_executable(SceneSatellite src/cli/scene_satellite.cpp)
+add_executable(SceneSatellite src/cli/scene_satellite.cpp src/cli/scene_gis.cpp)
 target_link_libraries(SceneSatellite PRIVATE DomDownToolCore)
 target_compile_features(SceneSatellite PRIVATE cxx_std_20)
 
