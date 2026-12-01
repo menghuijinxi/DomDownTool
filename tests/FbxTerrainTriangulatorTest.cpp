@@ -73,6 +73,25 @@ void verifyPeakAddsDetail()
     requireValidTriangles(result);
 }
 
+void verifyInteriorConstraints()
+{
+    const auto heights = flatHeights(8, 8, 42.);
+    const auto boundary = squareBoundary(8, 8);
+    const auto triangulate = [&](const std::vector<FbxTerrainGridPoint>& interior,
+                                 uint32_t budget) {
+        return DownTool::BuildFbxTerrainTin(8, 8, heights, boundary, 1., budget, {}, interior);
+    };
+    const auto result = triangulate({{2, 4}, {6, 4}}, 6);
+    require(result.points.size() == 6 && result.triangles.size() == 6,
+            "flat terrain lost its interior constraints");
+    requireValidTriangles(result);
+    require(triangulate({{2, 4}, {6, 4}}, 5).points.empty(),
+            "interior constraints exceeded the budget");
+    require(triangulate({{0, 4}}, 0).points.empty() && triangulate({{9, 4}}, 0).points.empty() &&
+                triangulate({{2, 4}, {2, 4}}, 0).points.empty(),
+            "invalid interior constraints were accepted");
+}
+
 void verifyCurvatureRefinesConstantHeights()
 {
     constexpr uint32_t width = 16;
@@ -341,6 +360,7 @@ int main()
     try
     {
         verifyPlaneUsesBoundaryOnly();
+        verifyInteriorConstraints();
         verifyPeakAddsDetail();
         verifyCurvatureRefinesConstantHeights();
         verifyInvalidInputIsRejected();

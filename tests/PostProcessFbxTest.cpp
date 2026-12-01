@@ -1155,6 +1155,39 @@ namespace
         return true;
     }
 
+    bool RequireFlattenedSphereSurface(const std::filesystem::path& path,
+                                       const DownTool::LonLat& center, double expected,
+                                       unsigned meshCount)
+    {
+        Assimp::Importer sphereImporter;
+        const auto* sphere =
+            postprocess_test::ReadFbxScene(sphereImporter, path);
+        if (!postprocess_test::Require(sphere && sphere->mNumMeshes == meshCount,
+                                       "平整区域没有生成对应的球面地块"))
+        {
+            return false;
+        }
+        const GeographicLib::LocalCartesian reference(center.lat, center.lon, 0.);
+        double maximumHeightError = 0.;
+        for (unsigned index = 0; index < sphere->mNumMeshes; ++index)
+        {
+            const auto& mesh = *sphere->mMeshes[index];
+            for (unsigned face = 0; face < mesh.mNumFaces; ++face)
+            {
+                const auto* corners = mesh.mFaces[face].mIndices;
+                const auto centroid = (mesh.mVertices[corners[0]] + mesh.mVertices[corners[1]] +
+                                       mesh.mVertices[corners[2]]) / 3.F;
+                double latitude = 0., longitude = 0., elevationMeters = 0.;
+                reference.Reverse(centroid.x * .01, centroid.y * .01, centroid.z * .01,
+                                  latitude, longitude, elevationMeters);
+                maximumHeightError = std::max(maximumHeightError,
+                                              std::abs(elevationMeters - expected));
+            }
+        }
+        fmt::print("平整区球面三角面重心的最大海拔偏差：{:.4f} 米\n", maximumHeightError);
+        return postprocess_test::Require(maximumHeightError < .01, "平整区球面面内高差超过 1 厘米");
+    }
+
     bool RequireFlattenedTerrainMesh(const std::filesystem::path& testRoot)
     {
         const auto root = testRoot / "flattened-terrain";
@@ -1164,7 +1197,7 @@ namespace
         tool.SetPostProcessEnabled(true);
         tool.SetPostProcessFbxEnabled(true);
         tool.SetFbxTextureSize(64);
-        tool.SetFbxShape(DownTool::FbxPlanetShape::Plane);
+        tool.SetFbxShape(DownTool::FbxPlanetShape::Both);
         tool.SetFbxTerrainHeightEnabled(true);
         tool.SetFbxTerrainSampleRateMeters(30.);
         DownTool::CopernicusDemOptions options;
@@ -1208,7 +1241,8 @@ namespace
         Assimp::Importer importer;
         const auto* scene = postprocess_test::ReadFbxScene(importer, root / "FBX/plane.fbx");
         if (!postprocess_test::Require(scene && scene->mNumMeshes >= 4,
-                                       "平整区域没有生成多块地形 FBX"))
+                                       "平整区域没有生成多块地形 FBX") ||
+            !RequireFbxTerrainSeamsClosed(root / "FBX/plane.fbx"))
         {
             return false;
         }
@@ -1225,6 +1259,23 @@ namespace
                 }
             }
         }
+        if (!RequireFlattenedSphereSurface(root / "FBX/sphere.fbx", tool.GetCenterLonLat(),
+                                           expected, scene->mNumMeshes))
+        {
+            return false;
+        }
+        tool.SetFbxShape(DownTool::FbxPlanetShape::Plane);
+        tool.SetFbxTerrainMaximumTriangles(32);
+        tool.SetFbxOutputPath(postprocess_test::PathToUtf8String(root / "limited-FBX"));
+        tool.RunPostProcessForTest();
+        const auto counts = CountFbxFacesByMesh(root / "limited-FBX/plane.fbx");
+        if (!postprocess_test::Require(counts.size() == scene->mNumMeshes &&
+                std::ranges::all_of(counts, [](size_t count) { return count > 2 && count <= 32; }),
+                "平整区在有限预算下丢失细分或超过每块面数上限"))
+        {
+            return false;
+        }
+        tool.SetFbxTerrainMaximumTriangles(0);
         // 小范围未覆盖采样网格点时，也必须沿轮廓切出平整面。
         options.SetFlattenPolygonsWgs84(
             {{{0.02001, -0.02004}, {0.02004, -0.02004}, {0.02004, -0.02001}, {0.02001, -0.02001}}});
@@ -1262,6 +1313,11 @@ namespace
                  std::numbers::pi / 2.) *
                     180. / std::numbers::pi);
         };
+        const auto nearTinyRegion = [&](const aiVector3D& vertex) {
+            const auto point = coordinate(vertex);
+            return std::abs(point.lon - 0.020025) < .00002 &&
+                   std::abs(point.lat + 0.020025) < .00002;
+        };
         for (unsigned index = 0; index < tinyScene->mNumMeshes; ++index)
         {
             const auto& mesh = *tinyScene->mMeshes[index];
@@ -1271,6 +1327,16 @@ namespace
                 const auto& first = mesh.mVertices[triangle.mIndices[0]];
                 const auto& second = mesh.mVertices[triangle.mIndices[1]];
                 const auto& third = mesh.mVertices[triangle.mIndices[2]];
+                if (nearTinyRegion(first) || nearTinyRegion(second) || nearTinyRegion(third))
+                {
+                    const float longestEdgeCm = std::max({(first - second).Length(),
+                        (second - third).Length(), (third - first).Length()});
+                    if (!postprocess_test::Require(longestEdgeCm < 40000.F,
+                            "平整区边缘仍有三角面跨越 400 米"))
+                    {
+                        return false;
+                    }
+                }
                 if (DownTool::GeographicRingContainsPoint(
                         polygon, coordinate((first + second + third) / 3.F)))
                 {

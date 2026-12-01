@@ -179,6 +179,7 @@ namespace
 		double geometricErrorMeters = 1.;
 		std::vector<double> heights;
         std::vector<std::array<double, 3>> spherePositionsMeters;
+        std::vector<DownTool::FbxTerrainGridPoint> flattenInteriorPoints;
         std::vector<FbxTerrainCell> leaves;
 		std::unordered_map<uint32_t, std::vector<uint32_t>> horizontalPoints;
 		std::unordered_map<uint32_t, std::vector<uint32_t>> verticalPoints;
@@ -1519,6 +1520,89 @@ namespace
 			WebMercatorToLonLat(0., mercatorY).lat);
 	}
 
+    std::vector<uint32_t> FlattenSampleAxis(double spanMeters, uint32_t gridSize,
+                                            uint32_t maximumSegments)
+    {
+        // 250 米方格的对角线在地球表面的弦高约 2.5 毫米，为建筑贴地留出余量。
+        constexpr double kTargetSpacingMeters = 250.;
+        const auto segments = std::min({gridSize, maximumSegments,
+            std::max(4u, static_cast<uint32_t>(std::ceil(spanMeters / kTargetSpacingMeters)))});
+        std::vector<uint32_t> axis;
+        for (uint32_t index = 0; index <= segments; ++index)
+        {
+            axis.push_back(index * gridSize / segments);
+        }
+        return axis;
+    }
+
+    bool AddFlattenTerrainSamples(FbxTerrainMeshPlan& plan,
+                                  const DownTool::FbxTerrainRegionClipper& coverage,
+                                  std::string& error)
+    {
+        if (!coverage.IsActive())
+        {
+            return true;
+        }
+        const auto bounds = [&](uint32_t left, uint32_t top, uint32_t right, uint32_t bottom) {
+            const auto nw = FbxTerrainGridToLonLat(plan, left, top);
+            const auto se = FbxTerrainGridToLonLat(plan, right, bottom);
+            return DownTool::GeographicBounds{nw.lon, se.lon, se.lat, nw.lat};
+        };
+        const auto tile = bounds(0, 0, plan.gridWidth, plan.gridHeight);
+        bool visible = false;
+        if (!coverage.HasVisibleArea(tile, visible, error))
+        {
+            return false;
+        }
+        if (!visible)
+        {
+            return true;
+        }
+
+        // 每个内部点占两个面，有限预算最多拨出四分之一给内部保形点。
+        const auto budget = plan.textureInfo->terrainMaximumTriangles;
+        const uint32_t maximumSegments = budget == 0 ? kMaximumFbxTerrainGridSize :
+            1u + static_cast<uint32_t>(std::sqrt((budget - 2) / 8.));
+        const auto xs = FlattenSampleAxis(LongitudeToWebMercatorX(tile.east - tile.west),
+                                          plan.gridWidth, maximumSegments);
+        const auto ys = FlattenSampleAxis(LatitudeToWebMercatorY(tile.north) -
+                                              LatitudeToWebMercatorY(tile.south),
+                                          plan.gridHeight, maximumSegments);
+        for (size_t row = 0; row < ys.size(); ++row)
+        {
+            for (size_t column = 0; column < xs.size(); ++column)
+            {
+                // 与轮廓相交的格子保留四角，小于采样间距的多边形也能锚定周围地形。
+                const auto neighborhood = bounds(xs[column == 0 ? 0 : column - 1],
+                    ys[row == 0 ? 0 : row - 1], xs[std::min(column + 1, xs.size() - 1)],
+                    ys[std::min(row + 1, ys.size() - 1)]);
+                if (!coverage.HasVisibleArea(neighborhood, visible, error))
+                {
+                    return false;
+                }
+                if (!visible)
+                {
+                    continue;
+                }
+                const auto x = xs[column];
+                const auto y = ys[row];
+                if (y == 0 || y == plan.gridHeight)
+                {
+                    plan.horizontalPoints[y].push_back(x);
+                }
+                else if (x == 0 || x == plan.gridWidth)
+                {
+                    plan.verticalPoints[x].push_back(y);
+                }
+                else
+                {
+                    plan.flattenInteriorPoints.push_back({x, y});
+                }
+            }
+        }
+        return true;
+    }
+
     std::optional<FbxTerrainMeshPlan> BuildAdaptiveFbxTerrainMeshPlan(
         const FbxTextureOutputInfo& textureInfo, const FbxGlobalPixelBounds& requestBounds,
         double elevationReferenceMeters, double sampleRateMeters,
@@ -1709,8 +1793,6 @@ namespace
 			plan.verticalPoints[maxX].insert(
 				plan.verticalPoints[maxX].end(), {cell.minY, maxY});
 		}
-		SortAndDeduplicateFbxTerrainPoints(plan.horizontalPoints);
-		SortAndDeduplicateFbxTerrainPoints(plan.verticalPoints);
 		return plan;
 	}
 
@@ -1961,7 +2043,8 @@ namespace
         const bool sphere = shape == DownTool::FbxPlanetShape::Sphere;
         const DownTool::FbxTerrainTinResult tin = DownTool::BuildFbxTerrainTin(
             plan.gridWidth, plan.gridHeight, plan.heights, boundary, plan.geometricErrorMeters,
-            maximumTriangles, sphere ? plan.spherePositionsMeters : noPositions);
+            maximumTriangles, sphere ? plan.spherePositionsMeters : noPositions,
+            plan.flattenInteriorPoints);
         if (tin.points.empty() || tin.triangles.empty())
 		{
             throw std::runtime_error("FBX 地形三角化失败，未回退到其他算法。");
@@ -4845,6 +4928,7 @@ bool DownTool::DownToolBase::GenerateFbxMeshes(FbxTileLayout& layout) const
         return false;
     }
     std::vector<std::unique_ptr<FbxTerrainFlattenRegion>> flattenRegions;
+    Wgs84Polygons flattenPolygons;
     if (FbxTerrainHeightEnabled)
     {
         for (const auto& region : fbxFlattenRegions_)
@@ -4856,7 +4940,15 @@ bool DownTool::DownToolBase::GenerateFbxMeshes(FbxTileLayout& layout) const
                 return false;
             }
             flattenRegions.push_back(std::move(flattened));
+            flattenPolygons.push_back(region.GetPolygon());
         }
+    }
+    FbxTerrainRegionClipper flattenCoverage;
+    if (!flattenCoverage.Initialize(flattenPolygons, {}, regionError,
+                                    [this] { return IsStopRequested(); }))
+    {
+        fmt::print("FBX 平整区域初始化失败：{}\n", regionError);
+        return false;
     }
     const std::string distanceError = fbxDistanceLod_.Validate();
     if (!distanceError.empty())
@@ -5149,6 +5241,13 @@ bool DownTool::DownToolBase::GenerateFbxMeshes(FbxTileLayout& layout) const
                     fmt::print("FBX 导出失败：无法生成地形采样网格。\n");
                     return std::vector<FbxMeshData>{};
                 }
+                if (!AddFlattenTerrainSamples(*plan, flattenCoverage, regionError))
+                {
+                    fmt::print("FBX 平整区域采样失败：{}\n", regionError);
+                    return std::vector<FbxMeshData>{};
+                }
+                SortAndDeduplicateFbxTerrainPoints(plan->horizontalPoints);
+                SortAndDeduplicateFbxTerrainPoints(plan->verticalPoints);
                 terrainPlans.push_back(std::move(*plan));
             }
             if (!SynchronizeFbxTerrainMeshPlanEdges(terrainPlans))

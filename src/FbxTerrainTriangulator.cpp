@@ -56,7 +56,8 @@ public:
     {
     }
 
-    bool Initialize(const std::vector<FbxTerrainGridPoint>& boundary)
+    bool Initialize(const std::vector<FbxTerrainGridPoint>& boundary,
+                    const std::vector<FbxTerrainGridPoint>& interior)
     {
         // 只在初始化时调用 CDT；之后逐点局部细化，不重建整个三角网。
         CDT::Triangulation<double> cdt;
@@ -67,6 +68,10 @@ public:
             vertices.push_back(CDT::V2d<double>::make(boundary[i].x, boundary[i].y));
             edges.emplace_back(i, static_cast<uint32_t>((i + 1) % boundary.size()));
         }
+        for (const auto point : interior)
+        {
+            vertices.push_back(CDT::V2d<double>::make(point.x, point.y));
+        }
         cdt.insertVertices(vertices);
         cdt.insertEdges(edges);
         cdt.eraseOuterTrianglesAndHoles();
@@ -75,6 +80,7 @@ public:
             return false;
         }
         points_ = boundary;
+        points_.insert(points_.end(), interior.begin(), interior.end());
         for (const auto& triangle : cdt.triangles)
         {
             AddTriangle(triangle.vertices[0], triangle.vertices[2], triangle.vertices[1],
@@ -539,7 +545,8 @@ FbxTerrainTinResult BuildFbxTerrainTin(uint32_t gridWidth, uint32_t gridHeight,
                                        const std::vector<double>& heights,
                                        const std::vector<FbxTerrainGridPoint>& boundaryPoints,
                                        double geometricErrorMeters, uint32_t maximumTriangles,
-                                       const std::vector<std::array<double, 3>>& positionsMeters)
+                                       const std::vector<std::array<double, 3>>& positionsMeters,
+                                       const std::vector<FbxTerrainGridPoint>& interiorPoints)
 {
     // 整数内圆谓词的四次乘积在该范围内不会溢出；正式导出最多使用 1024 段。
     constexpr uint32_t maximumGridExtent = 4096;
@@ -563,8 +570,30 @@ FbxTerrainTinResult BuildFbxTerrainTin(uint32_t gridWidth, uint32_t gridHeight,
     {
         return {};
     }
+    if (maximumTriangles != 0 &&
+        boundaryPoints.size() - 2 + 2 * interiorPoints.size() > maximumTriangles)
+    {
+        return {};
+    }
+    if (!interiorPoints.empty())
+    {
+        std::vector<bool> occupied(heights.size());
+        for (const auto point : interiorPoints)
+        {
+            if (point.x == 0 || point.x >= gridWidth || point.y == 0 || point.y >= gridHeight)
+            {
+                return {};
+            }
+            const size_t index = static_cast<size_t>(point.y) * (gridWidth + 1) + point.x;
+            if (occupied[index])
+            {
+                return {};
+            }
+            occupied[index] = true;
+        }
+    }
     ProgressiveTerrain terrain(gridWidth, gridHeight, heights, positionsMeters);
-    if (!terrain.Initialize(boundaryPoints))
+    if (!terrain.Initialize(boundaryPoints, interiorPoints))
     {
         return {};
     }
