@@ -86,6 +86,8 @@ namespace DownTool
 
 		std::vector<std::string> ResolveAvailableYears();
 
+		std::string GetLayerCacheName() const;
+
 		const std::string& GetResolvedYear() const { return ResolvedYear; }
 
 		const std::string& GetRegionGbCode() const { return RegionGbCode; }
@@ -141,7 +143,6 @@ namespace DownTool
 
 		std::string BuildChangeCityUrl() const;
 
-		std::string GetLayerCacheName() const;
 
 		void StartDownWithTransparentEmptyTiles();
 

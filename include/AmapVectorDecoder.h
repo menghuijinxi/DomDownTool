@@ -118,6 +118,7 @@ namespace DownTool
             const AmapVectorDecodedData& decodedData,
             const std::filesystem::path& outputPath,
             std::string& error,
-            const std::function<bool()>& cancellationRequested = {});
+            const std::function<bool()>& cancellationRequested = {},
+            bool forceWgs84 = false);
     };
 }

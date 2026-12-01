@@ -8,6 +8,7 @@
 并上传 `DomDownToolPreview.exe`。如果同时发布多个架构，附件分别命名为
 `DomDownToolPreview-x64.exe`、`DomDownToolPreview-x86.exe` 等。更新器优先选择匹配架构的附件。
 
+- [SceneSatellite 无界面地图与 GIS 导出](SceneSatellite.md)，按 UE 偏移或经纬度组合底图、GIS 图层、颜色与 GeoJSON。
 - [高德 GIS 下载与 PNG 渲染](amap-gis-download.md)：构建命令、参数说明、常用命令、
   输出目录和 C++ 调用示例。
 - [卫星图和栅格地图命令行下载](satellite-download.md)：地图源、下载范围、缓存、合并大图、

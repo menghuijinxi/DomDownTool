@@ -19,18 +19,12 @@
 #include <utility>
 #include <vector>
 
-#include "ArcGISDown.h"
 #include "AmapBuildingFbxExporter.h"
 #include "AmapVectorDownloader.h"
 #include "AmapVectorShapefileWriter.h"
-#include "BaiduDown.h"
-#include "BingDown.h"
 #include "CopernicusDem.h"
 #include "DownToolBase.h"
-#include "GaoDeDown.h"
-#include "GoogleDown.h"
-#include "TencentDown.h"
-#include "TianDiTuDown.h"
+#include "RasterDownloader.h"
 #include "TianDiTuMultidateDown.h"
 
 #include "fmt/format.h"
@@ -796,60 +790,6 @@ bool CopyBuildingFbxArtifacts(const std::filesystem::path& sourceRoot,
         return false;
     }
     return true;
-}
-
-std::unique_ptr<DownTool::DownToolBase> CreateDownloader(std::string_view sourceId)
-{
-    if (sourceId == "gaode.satellite")
-    {
-        return std::make_unique<DownTool::GaoDeDown>(DownTool::GaoDeMapType::Satellite);
-    }
-    if (sourceId == "gaode.electronic")
-    {
-        return std::make_unique<DownTool::GaoDeDown>(DownTool::GaoDeMapType::Electronic);
-    }
-    if (sourceId == "gaode.roads")
-    {
-        return std::make_unique<DownTool::GaoDeDown>(
-            DownTool::GaoDeMapType::RoadNetworkOverlay);
-    }
-    if (sourceId == "tencent.satellite")
-    {
-        return std::make_unique<DownTool::TencentDown>();
-    }
-    if (sourceId == "tencent.electronic")
-    {
-        return std::make_unique<DownTool::TencentDown>(DownTool::TencentMapType::Electronic);
-    }
-    if (sourceId == "tianditu.satellite")
-    {
-        return std::make_unique<DownTool::TianDiTuDown>();
-    }
-    if (sourceId == "tianditu.multidate")
-    {
-        return std::make_unique<DownTool::TianDiTuMultidateDown>();
-    }
-    if (sourceId == "baidu.satellite")
-    {
-        return std::make_unique<DownTool::BaiduDown>();
-    }
-    if (sourceId == "baidu.electronic")
-    {
-        return std::make_unique<DownTool::BaiduDown>(DownTool::BaiduMapType::Electronic);
-    }
-    if (sourceId == "google.satellite")
-    {
-        return std::make_unique<DownTool::GoogleDown>();
-    }
-    if (sourceId == "bing.satellite")
-    {
-        return std::make_unique<DownTool::BingDown>();
-    }
-    if (sourceId == "arcgis.satellite")
-    {
-        return std::make_unique<DownTool::ArcGISDown>();
-    }
-    return nullptr;
 }
 
 double ProgressRatio(uint64_t completed, uint64_t total)
@@ -2574,7 +2514,7 @@ bool DomDownToolPreview::ExportTaskManager::RunSatelliteDownloaderToRoot(
         return false;
     }
     std::unique_ptr<DownTool::DownToolBase> downloader =
-        downloaderFactory_ ? downloaderFactory_(source.id) : CreateDownloader(source.id);
+        downloaderFactory_ ? downloaderFactory_(source.id) : DownTool::CreateRasterDownloader(source.id);
     if (!downloader)
     {
         error = "当前地图源不能导出卫星图。";

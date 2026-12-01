@@ -10,8 +10,9 @@ namespace scene_gis
 {
 using nlohmann::json;
 
-void Download(const std::string &provider, const DownTool::LonLat &center, double radius,
-              const std::filesystem::path &cache, const std::filesystem::path &geojson)
+DownTool::AmapVectorDownloadOptions DownloadOptions(const std::string &provider,
+                                                    const DownTool::LonLat &center, double radius,
+                                                    const std::filesystem::path &cache)
 {
     DownTool::AmapVectorDownloadOptions options;
     options.centerWgs84 = center;
@@ -25,6 +26,13 @@ void Download(const std::string &provider, const DownTool::LonLat &center, doubl
     options.rawTileCachePath = cache / std::filesystem::u8path("高德地图/gis数据/pbf缓存");
     options.SetTencentCachePath(cache / std::filesystem::u8path("腾讯地图/gis数据/vector缓存"));
     options.SetBaiduCachePath(cache / std::filesystem::u8path("百度地图/gis数据/vector缓存"));
+    return options;
+}
+
+void Download(const std::string &provider, const DownTool::LonLat &center, double radius,
+              const std::filesystem::path &cache, const std::filesystem::path &geojson)
+{
+    auto options = DownloadOptions(provider, center, radius, cache);
     options.geoJsonOutputPath = geojson;
     const auto result = DownTool::AmapVectorDownloader().DownloadGeoJson(options);
     if (!result.success)

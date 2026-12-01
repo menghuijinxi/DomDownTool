@@ -1,3 +1,5 @@
+#include "cli/gis_style.h"
+
 #include <algorithm>
 #include <cctype>
 #include <cstdint>
@@ -129,118 +131,6 @@ namespace
         {
             return false;
         }
-    }
-
-    bool ParseHexByte(const std::string& text, size_t offset, uint8_t& value)
-    {
-        const auto hexValue = [](char character) -> int
-        {
-            if (character >= '0' && character <= '9')
-            {
-                return character - '0';
-            }
-            if (character >= 'a' && character <= 'f')
-            {
-                return character - 'a' + 10;
-            }
-            if (character >= 'A' && character <= 'F')
-            {
-                return character - 'A' + 10;
-            }
-            return -1;
-        };
-
-        const int high = hexValue(text[offset]);
-        const int low = hexValue(text[offset + 1]);
-        if (high < 0 || low < 0)
-        {
-            return false;
-        }
-        value = static_cast<uint8_t>((high << 4) | low);
-        return true;
-    }
-
-    bool ParseColor(const std::string& text, DownTool::AmapVectorColor& color)
-    {
-        const std::string hex = !text.empty() && text.front() == '#' ? text.substr(1) : text;
-        if (hex.size() != 6 && hex.size() != 8)
-        {
-            return false;
-        }
-        if (!ParseHexByte(hex, 0, color.red) ||
-            !ParseHexByte(hex, 2, color.green) ||
-            !ParseHexByte(hex, 4, color.blue))
-        {
-            return false;
-        }
-        color.alpha = 255;
-        return hex.size() == 6 || ParseHexByte(hex, 6, color.alpha);
-    }
-
-    bool ParseCategory(
-        const std::string& text,
-        DownTool::AmapVectorRenderCategory& category)
-    {
-        static const std::map<std::string, DownTool::AmapVectorRenderCategory> categories = {
-            { "all", DownTool::AmapVectorRenderCategory::All },
-            { "point", DownTool::AmapVectorRenderCategory::Point },
-            { "road", DownTool::AmapVectorRenderCategory::Road },
-            { "green", DownTool::AmapVectorRenderCategory::Green },
-            { "highway", DownTool::AmapVectorRenderCategory::Highway },
-            { "subway", DownTool::AmapVectorRenderCategory::Subway },
-            { "transit", DownTool::AmapVectorRenderCategory::Subway },
-            { "building", DownTool::AmapVectorRenderCategory::Building },
-            { "water", DownTool::AmapVectorRenderCategory::Water },
-            { "boundary", DownTool::AmapVectorRenderCategory::Boundary },
-            { "line", DownTool::AmapVectorRenderCategory::Boundary },
-            { "other", DownTool::AmapVectorRenderCategory::Other }
-        };
-        const auto iterator = categories.find(ToLowerAscii(text));
-        if (iterator == categories.end())
-        {
-            return false;
-        }
-        category = iterator->second;
-        return true;
-    }
-
-    bool ParseCategories(
-        const std::string& text,
-        std::set<DownTool::AmapVectorRenderCategory>& categories)
-    {
-        categories.clear();
-        size_t start = 0;
-        while (start <= text.size())
-        {
-            const size_t separator = text.find(',', start);
-            const std::string item = text.substr(
-                start,
-                separator == std::string::npos ? std::string::npos : separator - start);
-            DownTool::AmapVectorRenderCategory category;
-            if (item.empty() || !ParseCategory(item, category))
-            {
-                return false;
-            }
-            categories.insert(category);
-            if (separator == std::string::npos)
-            {
-                break;
-            }
-            start = separator + 1;
-        }
-        return !categories.empty();
-    }
-
-    bool ParseColorOverride(
-        const std::string& text,
-        DownTool::AmapVectorRenderCategory& category,
-        DownTool::AmapVectorColor& color)
-    {
-        const size_t separator = text.find('=');
-        return separator != std::string::npos &&
-            ParseCategory(text.substr(0, separator), category) &&
-            category != DownTool::AmapVectorRenderCategory::All &&
-            ParseColor(text.substr(separator + 1), color);
     }
 
     bool ParseFeatureCode(const std::string& text, std::pair<uint32_t, uint32_t>& code)
@@ -408,7 +298,7 @@ namespace
             }
             else if (argument == "--types")
             {
-                if (!ParseCategories(value, options.download.render.categories))
+                if (!gis_style::ParseCategories(value, options.download.render.categories))
                 {
                     error = "--types 包含未知类型。";
                     return false;
@@ -418,7 +308,7 @@ namespace
             {
                 DownTool::AmapVectorRenderCategory category;
                 DownTool::AmapVectorColor color;
-                if (!ParseColorOverride(value, category, color))
+                if (!gis_style::ParseColorOverride(value, category, color))
                 {
                     error = "--color 格式应为 water=#2DA050 或 water=#2DA050FF。";
                     return false;
