@@ -64,7 +64,6 @@ namespace
     constexpr uint32_t kMaximumDownloadRetryRounds = 3;
     constexpr uint32_t kMaximumFbxTerrainGridSize = 1024;
 	constexpr double kMinimumFbxTerrainGeometricErrorMeters = 1.;
-    constexpr double kMaximumSphereGeometricErrorMeters = .5;
     constexpr double kMaximumSphereSampleStepMeters = 1000.;
 
     struct TileRepairTask
@@ -127,6 +126,7 @@ namespace
 		double centerPixelY = 0.;
 		double distanceCm = 0.;
         uint32_t terrainMaximumTriangles = 0;
+        double maximumSphereErrorMeters = DownTool::kDefaultSphereErrorMeters;
 		bool partial = false;
 		FbxGlobalPixelBounds pixelBounds;
 		DownTool::TileRange tileRange;
@@ -918,15 +918,8 @@ namespace
 		const std::filesystem::path& path,
 		const std::filesystem::path& basePath)
 	{
-		std::error_code relativeError;
-		std::filesystem::path relativePath =
-			std::filesystem::relative(path, basePath, relativeError);
-		if (relativeError)
-		{
-			relativePath = path;
-		}
-
-		std::string text = PathToUtf8String(relativePath);
+        // 材质写出时贴图可能尚未生成，路径由同一分块布局确定。
+        std::string text = PathToUtf8String(path.lexically_relative(basePath));
 		std::replace(text.begin(), text.end(), '\\', '/');
 		return text;
 	}
@@ -1146,6 +1139,7 @@ namespace
             {"distancecm", textureInfo.distanceCm},
             {"distancemeters", textureInfo.distanceCm / 100.},
             {"terrainmaximumtriangles", textureInfo.terrainMaximumTriangles},
+            {"maximumsphereerrormeters", textureInfo.maximumSphereErrorMeters},
             {"distanceoffset", static_cast<int>(textureInfo.distanceOffset)},
             {"gridx", textureInfo.gridX},
             {"gridy", textureInfo.gridY},
@@ -1610,8 +1604,10 @@ namespace
 
         const double heightErrorMeters =
             std::max(kMinimumFbxTerrainGeometricErrorMeters, std::max(1., sampleRateMeters) * 0.1);
-        const double geometricErrorMeters =
-            sphereCoordinates ? kMaximumSphereGeometricErrorMeters : heightErrorMeters;
+        // 放宽验收值时仍按原精度细化，避免改变预算充足地块的形状及共享边界。
+        const double geometricErrorMeters = sphereCoordinates
+            ? std::min(DownTool::kDefaultSphereErrorMeters, textureInfo.maximumSphereErrorMeters)
+            : heightErrorMeters;
         plan.geometricErrorMeters = geometricErrorMeters;
 		const auto calculateCellError = [&plan](const FbxTerrainCell& cell)
 		{
@@ -1971,13 +1967,14 @@ namespace
             throw std::runtime_error("FBX 地形三角化失败，未回退到其他算法。");
 		}
         if (shape == DownTool::FbxPlanetShape::Sphere &&
-            tin.maximumErrorMeters > kMaximumSphereGeometricErrorMeters + 1.e-6)
+            tin.maximumErrorMeters > textureInfo.maximumSphereErrorMeters + 1.e-6)
         {
             throw std::runtime_error(
                 fmt::format("球面地形块 {} 的三维采样误差 {:.3f}m 超过 {:.3f}m；"
-                            "请提高面数上限（0 为不限）或减小采样间距。",
+                            "当前块面数上限为 {}（0 为不限）。可在球面误差距离档位调整允许误差。",
                             MakeFbxMeshName(textureInfo.gridX, textureInfo.gridY),
-                            tin.maximumErrorMeters, kMaximumSphereGeometricErrorMeters));
+                            tin.maximumErrorMeters, textureInfo.maximumSphereErrorMeters,
+                            maximumTriangles));
         }
         fmt::print("地形块 {}：{} 顶点，{} 三角面，上限 {}，最大采样位置误差 {:.3f}m\n",
                    MakeFbxMeshName(textureInfo.gridX, textureInfo.gridY), tin.points.size(),
@@ -2877,6 +2874,12 @@ void DownTool::DownToolBase::WaitDown()
 		}
 	}
 }
+
+struct DownTool::DownToolBase::FbxTileLayout
+{
+    FbxGlobalPixelBounds requestBounds;
+    std::vector<FbxTextureOutputInfo> textures;
+};
 
 DownTool::DownToolBase::DownToolBase() = default;
 
@@ -4023,6 +4026,16 @@ void DownTool::DownToolBase::RunPostProcess()
 	}
 
 	fmt::print("开始瓦片后处理，输出目录：{}\n", PathToUtf8String(GetPostProcessRootPath()));
+    // 网格和贴图共用同一份分块布局。先完成几何验收，失败时跳过影像转换。
+    FbxTileLayout fbxLayout;
+    if (PostProcessFbxEnabled && !GenerateFbxMeshes(fbxLayout))
+    {
+        if (!IsStopRequested())
+        {
+            downloadError_ = "底板 FBX 网格生成失败。";
+        }
+        return;
+    }
 	bool maxZoomTilesReady = false;
 	if (!IsStopRequested() && (PostProcessEnabled ||
 		PostProcessMaxZoomOnlyEnabled || PostProcessFbxEnabled))
@@ -4070,11 +4083,17 @@ void DownTool::DownToolBase::RunPostProcess()
 	if (!IsStopRequested() && PostProcessFbxEnabled)
 	{
 		const auto phaseStartTime = std::chrono::steady_clock::now();
-		if (!GeneratePostProcessFbx(maxZoomTilesReady))
-		{
-			fmt::print("后处理警告：FBX 导出失败或不完整。\n");
-		}
-		fmt::print("FBX 后处理耗时：{:.2f}s\n", SecondsSince(phaseStartTime));
+		if (!maxZoomTilesReady || !GenerateFbxTextures(fbxLayout))
+        {
+            if (!IsStopRequested())
+            {
+                downloadError_ = maxZoomTilesReady ? "底板 FBX 贴图或清单写入失败。"
+                                                   : "底板 FBX 所需的 XYZ 瓦片转换失败。";
+                fmt::print("{}\n", downloadError_);
+            }
+            return;
+        }
+        fmt::print("FBX 贴图与清单写入耗时：{:.2f}s\n", SecondsSince(phaseStartTime));
 	}
 
 	if (!IsStopRequested())
@@ -4087,6 +4106,7 @@ void DownTool::DownToolBase::RunPostProcess()
 bool DownTool::DownToolBase::GeneratePostProcessMaxZoomTiles(
 	const std::vector<Tile>& targetTiles)
 {
+    ReportProgress("转换 XYZ 瓦片", 0, targetTiles.size());
 	std::atomic_uint32_t processedCount = 0;
 	std::atomic_uint32_t failedCount = 0;
 
@@ -4810,6 +4830,12 @@ bool DownTool::DownToolBase::GeneratePostProcessMergedImage(
 
 bool DownTool::DownToolBase::GeneratePostProcessFbx(bool postProcessTilesAvailable) const
 {
+    FbxTileLayout layout;
+    return postProcessTilesAvailable && GenerateFbxMeshes(layout) && GenerateFbxTextures(layout);
+}
+
+bool DownTool::DownToolBase::GenerateFbxMeshes(FbxTileLayout& layout) const
+{
     FbxTerrainRegionClipper regionClipper;
     std::string regionError;
     if (!regionClipper.Initialize(DownloadPolygonsWgs84, fbxExcludedPolygonsWgs84_,
@@ -4843,14 +4869,8 @@ bool DownTool::DownToolBase::GeneratePostProcessFbx(bool postProcessTilesAvailab
         fmt::print("FBX 导出失败：每块三角面上限必须为 0（不限）或至少 2。\n");
         return false;
     }
-	const auto totalStartTime = std::chrono::steady_clock::now();
 	if (IsStopRequested())
 	{
-		return false;
-	}
-	if (!postProcessTilesAvailable)
-	{
-		fmt::print("FBX 导出失败：最高层级后处理瓦片不可用。\n");
 		return false;
 	}
 	if (FbxTerrainHeightEnabled && !FbxElevationSampler)
@@ -4890,7 +4910,8 @@ bool DownTool::DownToolBase::GeneratePostProcessFbx(bool postProcessTilesAvailab
 		centerTilePixelX;
 	const double centerPixelY = static_cast<double>(centerTile.Y) * tileSize +
 		centerTilePixelY;
-	const FbxGlobalPixelBounds requestBounds{
+	auto& requestBounds = layout.requestBounds;
+    requestBounds = {
 		static_cast<double>(MinTile.X) * tileSize,
 		static_cast<double>(MinTile.Y) * tileSize,
 		(static_cast<double>(MaxTile.X) + 1.) * tileSize,
@@ -4912,11 +4933,10 @@ bool DownTool::DownToolBase::GeneratePostProcessFbx(bool postProcessTilesAvailab
 			textureSize)) + 1;
 
 	const std::filesystem::path outputRoot = GetFbxRootPath();
-	const std::filesystem::path textureRoot = outputRoot;
 	const FbxCoordinateContext coordinateContext =
 		BuildFbxCoordinateContext(CenterLonLat);
 
-	std::vector<FbxTextureOutputInfo> textureInfos;
+	auto& textureInfos = layout.textures;
 	textureInfos.reserve(static_cast<size_t>(std::max(0, maxGridX - minGridX + 1)) *
 		static_cast<size_t>(std::max(0, maxGridY - minGridY + 1)));
 
@@ -5062,6 +5082,8 @@ bool DownTool::DownToolBase::GeneratePostProcessFbx(bool postProcessTilesAvailab
 			textureInfo.centerPixelX = centerPixelX;
 			textureInfo.centerPixelY = centerPixelY;
 			textureInfo.distanceCm = distanceCm;
+            textureInfo.maximumSphereErrorMeters =
+                fbxDistanceLod_.ResolveSphereErrorMeters(distanceCm / 100.);
             textureInfo.terrainMaximumTriangles =
                 fbxDistanceLod_.ResolveMaximumTriangles(distanceCm / 100.,
                     FbxTerrainMaximumTriangles);
@@ -5076,9 +5098,9 @@ bool DownTool::DownToolBase::GeneratePostProcessFbx(bool postProcessTilesAvailab
 				Tile(maxTileX, maxTileY, Zoom));
 			textureInfo.bounds = BoundsFromCorners(northWestLonLat, southEastLonLat);
 			textureInfo.imageFormat = textureFormat;
-			textureInfo.texturePath = textureRoot / fmt::format(
+			textureInfo.texturePath = outputRoot / fmt::format(
 				"{}{}", textureName, textureExtension);
-			textureInfo.metadataPath = textureRoot / fmt::format("{}.json", textureName);
+			textureInfo.metadataPath = outputRoot / fmt::format("{}.json", textureName);
 			textureInfos.push_back(std::move(textureInfo));
 		}
 	}
@@ -5105,99 +5127,8 @@ bool DownTool::DownToolBase::GeneratePostProcessFbx(bool postProcessTilesAvailab
 		return false;
 	}
 
-	fmt::print("FBX 贴图生成：{} 张，贴图尺寸 {}，格式 {}，输出目录 {}\n",
-		textureInfos.size(),
-		FbxTextureSize,
-		textureFormat,
-		PathToUtf8String(textureRoot));
-
-	auto readTileImage = [&](const Tile& tile)
-	{
-		if (IsStopRequested())
-		{
-			return cv::Mat{};
-		}
-		if (!TargetTileIntersectsDownloadRange(tile))
-		{
-			return cv::Mat(
-				static_cast<int>(TileSize),
-				static_cast<int>(TileSize),
-				CV_8UC4,
-				cv::Scalar(0, 0, 0, 0));
-		}
-		return ReadBgraTile(GetPostProcessTileFilePath(tile), TileSize);
-	};
-
-	std::atomic_uint32_t processedCount = 0;
-	std::atomic_uint32_t failedCount = 0;
-	const uint32_t fbxTextureWorkerCount =
-		GetFbxTextureWorkerCount(FbxTextureSize, MaxDownQueue);
-	fmt::print("FBX 贴图生成 worker：{}\n", fbxTextureWorkerCount);
-	ParallelForIndex(
-		textureInfos.size(),
-		fbxTextureWorkerCount,
-		[&](size_t index)
-		{
-			const FbxTextureOutputInfo& textureInfo = textureInfos[index];
-			const std::string metadata =
-				BuildFbxTextureMetadataJson(textureInfo, textureRoot);
-			bool success = WriteFbxTextureImage(
-				textureInfo,
-				requestBounds,
-				TileSize,
-				readTileImage);
-			if (success && !WriteTextFile(textureInfo.metadataPath, metadata))
-			{
-				success = false;
-			}
-
-			if (!success)
-			{
-				failedCount.fetch_add(1, std::memory_order_relaxed);
-			}
-			const uint32_t currentCount =
-				processedCount.fetch_add(1, std::memory_order_relaxed) + 1;
-			if (currentCount % 64 == 0 || currentCount == textureInfos.size())
-			{
-				fmt::print("\rFBX 贴图生成: {}/{}",
-					currentCount,
-					textureInfos.size());
-			}
-			ReportProgress("生成 FBX 贴图", currentCount, textureInfos.size(),
-				failedCount.load(std::memory_order_relaxed));
-		},
-		[this] { return IsStopRequested(); });
-	if (IsStopRequested())
-	{
-		return false;
-	}
-	fmt::print("\rFBX 贴图生成: {}/{}，失败 {}\n",
-		textureInfos.size(),
-		textureInfos.size(),
-		failedCount.load());
-	if (failedCount.load() != 0)
-	{
-		return false;
-	}
-
-	if (IsStopRequested())
-	{
-		return false;
-	}
-    if (!WriteTextFile(textureRoot / "manifest.json",
-                       BuildFbxManifestJson(textureInfos, textureRoot,
-                                            FbxShape == FbxPlanetShape::Plane    ? "plane"
-                                            : FbxShape == FbxPlanetShape::Sphere ? "sphere"
-                                                                                 : "both",
-                                            FbxTextureSize, Zoom, TileSize, textureFormat,
-                                            FbxTerrainHeightEnabled, FbxElevationReferenceMeters,
-                                            FbxTerrainSampleRateMeters, FbxTerrainMaximumTriangles,
-                                            fbxDistanceLod_, fbxPerTile_)))
-    {
-		fmt::print("FBX 警告：manifest.json 写入失败。\n");
-	}
-
     auto buildMeshDatas = [&](FbxPlanetShape shape) {
+        ReportProgress("生成底板 FBX 网格", 0, textureInfos.size());
         std::vector<FbxTerrainMeshPlan> terrainPlans;
         if (FbxTerrainHeightEnabled)
         {
@@ -5300,6 +5231,7 @@ bool DownTool::DownToolBase::GeneratePostProcessFbx(bool postProcessTilesAvailab
                 }
             }
             meshDatas.push_back(std::move(meshData));
+            ReportProgress("生成底板 FBX 网格", textureIndex + 1, textureInfos.size());
         }
 		AssignFbxMeshNormals(meshDatas);
 		return meshDatas;
@@ -5311,6 +5243,12 @@ bool DownTool::DownToolBase::GeneratePostProcessFbx(bool postProcessTilesAvailab
         if (meshDatas.empty() || IsStopRequested())
         {
             return false;
+        }
+        // 覆写网格前撤下旧清单，贴图失败或取消时不能留下上一轮的完成标记。
+        const auto manifestPath = outputRoot / "manifest.json";
+        if (std::filesystem::is_regular_file(manifestPath))
+        {
+            std::filesystem::remove(manifestPath);
         }
         if (!fbxPerTile_)
         {
@@ -5343,26 +5281,115 @@ bool DownTool::DownToolBase::GeneratePostProcessFbx(bool postProcessTilesAvailab
         return true;
     };
 
-    bool meshSuccess = true;
-    if (FbxShape == FbxPlanetShape::Plane || FbxShape == FbxPlanetShape::Both)
-	{
-		if (IsStopRequested())
-		{
-			return false;
-		}
-        meshSuccess = exportMeshes(FbxPlanetShape::Plane, "plane") && meshSuccess;
+    if (FbxShape == FbxPlanetShape::Sphere)
+    {
+        return exportMeshes(FbxPlanetShape::Sphere, "sphere");
     }
-	if (FbxShape == FbxPlanetShape::Sphere || FbxShape == FbxPlanetShape::Both)
-	{
-		if (IsStopRequested())
-		{
-			return false;
-		}
-        meshSuccess = exportMeshes(FbxPlanetShape::Sphere, "sphere") && meshSuccess;
+    if (!exportMeshes(FbxPlanetShape::Plane, "plane"))
+    {
+        return false;
     }
+    return FbxShape != FbxPlanetShape::Both || exportMeshes(FbxPlanetShape::Sphere, "sphere");
+}
 
-	fmt::print("FBX 后处理总耗时：{:.2f}s\n", SecondsSince(totalStartTime));
-	return meshSuccess;
+bool DownTool::DownToolBase::GenerateFbxTextures(const FbxTileLayout& layout) const
+{
+    if (IsStopRequested())
+    {
+        return false;
+    }
+    const auto& textureInfos = layout.textures;
+    const auto textureRoot = GetFbxRootPath();
+    const auto& textureFormat = textureInfos.front().imageFormat;
+	fmt::print("FBX 贴图生成：{} 张，贴图尺寸 {}，格式 {}，输出目录 {}\n",
+		textureInfos.size(),
+		FbxTextureSize,
+		textureFormat,
+		PathToUtf8String(textureRoot));
+
+	auto readTileImage = [&](const Tile& tile)
+	{
+		if (IsStopRequested())
+		{
+			return cv::Mat{};
+		}
+		if (!TargetTileIntersectsDownloadRange(tile))
+		{
+			return cv::Mat(
+				static_cast<int>(TileSize),
+				static_cast<int>(TileSize),
+				CV_8UC4,
+				cv::Scalar(0, 0, 0, 0));
+		}
+		return ReadBgraTile(GetPostProcessTileFilePath(tile), TileSize);
+	};
+
+	std::atomic_uint32_t processedCount = 0;
+	std::atomic_uint32_t failedCount = 0;
+	const uint32_t fbxTextureWorkerCount =
+		GetFbxTextureWorkerCount(FbxTextureSize, MaxDownQueue);
+    ReportProgress("生成 FBX 贴图", 0, textureInfos.size());
+	fmt::print("FBX 贴图生成 worker：{}\n", fbxTextureWorkerCount);
+	ParallelForIndex(
+		textureInfos.size(),
+		fbxTextureWorkerCount,
+		[&](size_t index)
+		{
+			const FbxTextureOutputInfo& textureInfo = textureInfos[index];
+			const std::string metadata =
+				BuildFbxTextureMetadataJson(textureInfo, textureRoot);
+			bool success = WriteFbxTextureImage(
+				textureInfo,
+				layout.requestBounds,
+				TileSize,
+				readTileImage);
+			if (success && !WriteTextFile(textureInfo.metadataPath, metadata))
+			{
+				success = false;
+			}
+
+			if (!success)
+			{
+				failedCount.fetch_add(1, std::memory_order_relaxed);
+			}
+			const uint32_t currentCount =
+				processedCount.fetch_add(1, std::memory_order_relaxed) + 1;
+			if (currentCount % 64 == 0 || currentCount == textureInfos.size())
+			{
+				fmt::print("\rFBX 贴图生成: {}/{}",
+					currentCount,
+					textureInfos.size());
+			}
+			ReportProgress("生成 FBX 贴图", currentCount, textureInfos.size(),
+				failedCount.load(std::memory_order_relaxed));
+		},
+		[this] { return IsStopRequested(); });
+	if (IsStopRequested())
+	{
+		return false;
+	}
+	fmt::print("\rFBX 贴图生成: {}/{}，失败 {}\n",
+		textureInfos.size(),
+		textureInfos.size(),
+		failedCount.load());
+    if (failedCount.load() != 0)
+    {
+        return false;
+    }
+    if (!WriteTextFile(textureRoot / "manifest.json",
+                       BuildFbxManifestJson(textureInfos, textureRoot,
+                                            FbxShape == FbxPlanetShape::Plane    ? "plane"
+                                            : FbxShape == FbxPlanetShape::Sphere ? "sphere"
+                                                                                 : "both",
+                                            FbxTextureSize, Zoom, TileSize, textureFormat,
+                                            FbxTerrainHeightEnabled, FbxElevationReferenceMeters,
+                                            FbxTerrainSampleRateMeters, FbxTerrainMaximumTriangles,
+                                            fbxDistanceLod_, fbxPerTile_)))
+    {
+		fmt::print("FBX 导出失败：manifest.json 写入失败。\n");
+        return false;
+	}
+    return true;
 }
 
 bool DownTool::DownToolBase::WritePostProcessTileFromSourceZoom(

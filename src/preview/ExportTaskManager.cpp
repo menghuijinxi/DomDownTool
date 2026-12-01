@@ -15,6 +15,7 @@
 #include <optional>
 #include <sstream>
 #include <system_error>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -866,7 +867,7 @@ double GisProcessingRatio(const DownTool::GisProcessingProgress& progress)
             ProgressRatio(progress.GetCompleted(), progress.GetTotal())) / 4.;
 }
 
-double DownToolPhaseProgress(const DownTool::DownToolProgress& progress)
+double DownToolPhaseProgress(const DownTool::DownToolProgress& progress, bool exportFbx)
 {
     const double phaseRatio = ProgressRatio(progress.completed, progress.total);
     if (progress.stage.find("下载瓦片") != std::string::npos || progress.stage == "下载失败")
@@ -877,11 +878,19 @@ double DownToolPhaseProgress(const DownTool::DownToolProgress& progress)
     {
         return 0.72 + phaseRatio * 0.16;
     }
-    if (progress.stage.find("FBX") != std::string::npos)
+    if (progress.stage == "生成底板 FBX 网格")
+    {
+        return 0.45 + phaseRatio * 0.1;
+    }
+    if (progress.stage == "生成独立底板 FBX")
+    {
+        return 0.55 + phaseRatio * 0.03;
+    }
+    if (progress.stage == "生成 FBX 贴图")
     {
         return 0.88 + phaseRatio * 0.12;
     }
-    return 0.45 + phaseRatio * 0.27;
+    return exportFbx ? 0.58 + phaseRatio * 0.14 : 0.45 + phaseRatio * 0.27;
 }
 
 std::string GisModeName(GisExportMode mode)
@@ -1763,6 +1772,23 @@ std::optional<std::vector<std::filesystem::path>> ValidatedTaskOutputPaths(
     return paths;
 }
 
+// Windows 上的短时文件占用可能恰好发生在导出完成后。仅重试目录改名，复用暂存结果。
+void RenameExportDirectory(const std::filesystem::path& source,
+                           const std::filesystem::path& destination, std::error_code& error)
+{
+    constexpr int kMaximumRetries = 5;
+    for (int attempt = 0; ; ++attempt)
+    {
+        std::filesystem::rename(source, destination, error);
+        if (attempt == kMaximumRetries ||
+            (error != std::errc::permission_denied && error != std::errc::device_or_resource_busy))
+        {
+            return;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+}
+
 bool PublishTaskOutput(const std::filesystem::path& taskRoot,
                        const std::filesystem::path& stagingRoot, std::string& error)
 {
@@ -1771,7 +1797,7 @@ bool PublishTaskOutput(const std::filesystem::path& taskRoot,
     const bool hadOutput = std::filesystem::exists(taskRoot, pathError);
     if (!pathError && hadOutput)
     {
-        std::filesystem::rename(taskRoot, backupRoot, pathError);
+        RenameExportDirectory(taskRoot, backupRoot, pathError);
     }
     if (pathError)
     {
@@ -1779,14 +1805,14 @@ bool PublishTaskOutput(const std::filesystem::path& taskRoot,
         return false;
     }
 
-    std::filesystem::rename(stagingRoot, taskRoot, pathError);
+    RenameExportDirectory(stagingRoot, taskRoot, pathError);
     if (pathError)
     {
         error = "无法将新结果写回原任务目录：" + pathError.message();
         if (hadOutput)
         {
             std::error_code restoreError;
-            std::filesystem::rename(backupRoot, taskRoot, restoreError);
+            RenameExportDirectory(backupRoot, taskRoot, restoreError);
             if (restoreError)
             {
                 error += "；旧结果保留在 " + PathToUtf8(backupRoot) + "，恢复失败：" +
@@ -2639,12 +2665,12 @@ bool DomDownToolPreview::ExportTaskManager::RunSatelliteDownloaderToRoot(
         configuration.GetDownloadRegions(), DownTool::DownloadRegionRole::ExcludeTerrain));
     ConfigureFbxElevation(*downloader, elevationData);
     downloader->SetProgressCallback(
-        [this, taskId = queuedExport.taskId, stepIndex, stepCount, options](
+        [this, taskId = queuedExport.taskId, stepIndex, stepCount, options, exportFbx](
             const DownTool::DownToolProgress& progress)
         {
             const double phaseProgress = std::clamp(
                 options.stepProgressStart +
-                    DownToolPhaseProgress(progress) * options.stepProgressSpan,
+                    DownToolPhaseProgress(progress, exportFbx) * options.stepProgressSpan,
                 0., 1.);
             const double overall = (static_cast<double>(stepIndex) + phaseProgress) /
                 static_cast<double>(stepCount);
@@ -3008,10 +3034,10 @@ bool DomDownToolPreview::ExportTaskManager::RunGisExport(
     ConfigureFbxElevation(downloader, elevationData);
     downloader.SetMaxDownQueue(std::max(1u, std::thread::hardware_concurrency()));
     downloader.SetProgressCallback(
-        [this, taskId = queuedExport.taskId, stepIndex, stepCount, groupName](
+        [this, taskId = queuedExport.taskId, stepIndex, stepCount, groupName, exportFbx](
             const DownTool::DownToolProgress& progress)
         {
-            const double subProgress = 0.65 + DownToolPhaseProgress(progress) * 0.35;
+            const double subProgress = 0.65 + DownToolPhaseProgress(progress, exportFbx) * 0.35;
             UpdateProgress(taskId, progress.stage + " · " + groupName,
                            (static_cast<double>(stepIndex) + subProgress) /
                                static_cast<double>(stepCount),

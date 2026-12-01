@@ -279,7 +279,11 @@ namespace
             {
                 return false;
             }
-            tool.SetFbxOutputPath((root / "canceled").string());
+            const auto canceledRoot = root / "canceled";
+            std::filesystem::create_directories(canceledRoot);
+            std::filesystem::copy_file(root / "split" / "manifest.json",
+                                       canceledRoot / "manifest.json");
+            tool.SetFbxOutputPath(canceledRoot.string());
             tool.SetProgressCallback([&tool](const DownTool::DownToolProgress& progress) {
                 if (progress.stage == "生成独立底板 FBX" && progress.completed == 1)
                 {
@@ -293,10 +297,12 @@ namespace
             size_t canceledFiles = 0;
             for (const auto& entry : std::filesystem::directory_iterator(root / "canceled"))
             {
-                if (entry.path().extension() == ".fbx")
+                if (!postprocess_test::Require(entry.path().extension() == ".fbx",
+                                               "网格写出中取消后仍有贴图或清单"))
                 {
-                    ++canceledFiles;
+                    return false;
                 }
+                ++canceledFiles;
             }
             if (!postprocess_test::Require(canceledFiles == 1, "取消后仍继续写入独立 FBX 文件"))
             {
@@ -1328,9 +1334,23 @@ namespace
             return false;
         }
 
-        tool.RunPostProcessForTest();
-
         const std::filesystem::path planeFbxPath = fbxRoot / "plane.fbx";
+        bool meshReadyDuringXyz = false;
+        tool.SetProgressCallback([&](const DownTool::DownToolProgress& progress) {
+            if (progress.stage == "转换 XYZ 瓦片" && progress.completed == 0)
+            {
+                meshReadyDuringXyz = std::filesystem::is_regular_file(planeFbxPath) &&
+                                     !std::filesystem::exists(xyzRoot) &&
+                                     !postprocess_test::HasAnyPng(fbxRoot) &&
+                                     !std::filesystem::exists(fbxRoot / "manifest.json");
+            }
+        });
+        tool.RunPostProcessForTest();
+        tool.SetProgressCallback({});
+        if (!postprocess_test::Require(meshReadyDuringXyz, "XYZ 转换时应已写出网格，贴图应尚未生成"))
+        {
+            return false;
+        }
 
         if (!postprocess_test::RequireFileExists(xyzRoot / "meta.json") ||
             !postprocess_test::RequireFileExists(xyzRoot / "tilemapresource.xml") ||

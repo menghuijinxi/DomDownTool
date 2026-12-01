@@ -247,6 +247,8 @@ namespace
         if (terrainEnabled)
         {
             tool.SetFbxOutputPath(postprocess_test::PathToUtf8String(root / "budget-rejected"));
+            const auto rejectedXyz = root / "rejected-xyz";
+            tool.SetPostProcessOutputPath(postprocess_test::PathToUtf8String(rejectedXyz));
             tool.SetFbxTerrainMaximumTriangles(2);
             bool rejected = false;
             try
@@ -257,9 +259,35 @@ namespace
             {
                 rejected = std::string(error.what()).find("三维采样误差") != std::string::npos;
             }
-            if (!postprocess_test::Require(rejected, "球面精度超限时仍接受过小的面数上限"))
+            if (!postprocess_test::Require(rejected, "球面精度超限时仍接受过小的面数上限") ||
+                !postprocess_test::Require(!std::filesystem::exists(rejectedXyz) &&
+                                               !std::filesystem::exists(root / "budget-rejected"),
+                                           "球面精度超限后仍开始转换 XYZ 或写出贴图"))
             {
                 return false;
+            }
+            DownTool::FbxDistanceLod relaxed;
+            relaxed.SetSphereErrorRules({{10000., 200.}});
+            tool.SetFbxDistanceLod(relaxed);
+            const auto accepted = root / "budget-accepted";
+            tool.SetPostProcessOutputPath(postprocess_test::PathToUtf8String(root / "accepted-xyz"));
+            tool.SetFbxOutputPath(postprocess_test::PathToUtf8String(accepted));
+            tool.RunPostProcessForTest();
+            Assimp::Importer relaxedImporter;
+            const auto* relaxedScene =
+                postprocess_test::ReadFbxScene(relaxedImporter, accepted / "sphere.fbx");
+            if (!postprocess_test::Require(relaxedScene && relaxedScene->mNumMeshes > 0,
+                                           "放宽远景误差后未导出球面网格"))
+            {
+                return false;
+            }
+            for (unsigned index = 0; index < relaxedScene->mNumMeshes; ++index)
+            {
+                if (!postprocess_test::Require(relaxedScene->mMeshes[index]->mNumFaces <= 2,
+                                               "放宽误差后超过原有面数预算"))
+                {
+                    return false;
+                }
             }
         }
         return postprocess_test::Require(vertexError < .02,

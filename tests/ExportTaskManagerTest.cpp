@@ -924,11 +924,27 @@ bool verifyRestartAndRename(const std::filesystem::path& testRoot)
         if (!Require(lockedRestartFinished &&
                          manager.GetRecords().front().state == ExportTaskState::Failed &&
                          std::filesystem::exists(newImage),
-                     "输出目录被占用时没有报告失败并保留旧结果") ||
-            !Require(manager.Restart(taskId, configuration, error) &&
-                         waitForFinished(manager, taskId) &&
+                     "输出目录被占用时没有报告失败并保留旧结果"))
+        {
+            return false;
+        }
+        const HANDLE temporaryLock =
+            CreateFileW(taskRoot.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                        OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+        if (!Require(temporaryLock != INVALID_HANDLE_VALUE, "无法临时锁定测试输出目录"))
+        {
+            return false;
+        }
+        const bool publishing = manager.Restart(taskId, configuration, error) &&
+            waitForCondition([&] { return manager.GetRecords().front().stage == "正在更新导出文件"; });
+        if (publishing)
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(75));
+        }
+        CloseHandle(temporaryLock);
+        if (!Require(publishing && waitForFinished(manager, taskId) &&
                          manager.GetRecords().front().state == ExportTaskState::Succeeded,
-                     "解除目录占用后无法在原任务重新下载"))
+                     "短暂的目录占用解除后，已生成的新结果没有写回原任务"))
         {
             return false;
         }
@@ -2516,6 +2532,7 @@ bool runTest()
         DownTool::FbxDistanceLod componentLod;
         componentLod.SetTextureRules({{15000., 1024}});
         componentLod.SetTriangleRules({{20000., 128}, {40000., 0}});
+        componentLod.SetSphereErrorRules({{10000., 1.25}});
         component.SetDistanceLod(componentLod);
         group.components.push_back(std::move(component));
         configuration.groups.push_back(std::move(group));
@@ -2577,6 +2594,8 @@ bool runTest()
                     configuration->groups.front().components.front().
                         GetDistanceLod().GetTextureRules() ==
                             std::vector<DownTool::FbxDistanceLodRule>{{15000., 1024}} &&
+                    configuration->groups.front().components.front().
+                        GetDistanceLod().ResolveSphereErrorMeters(10000.) == 1.25 &&
                     configuration->groups.front().components.front().
                         GetDistanceLod().GetTriangleRules() ==
                             std::vector<DownTool::FbxDistanceLodRule>{

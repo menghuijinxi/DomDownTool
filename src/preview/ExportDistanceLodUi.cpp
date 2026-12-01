@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdint>
 #include <optional>
+#include <type_traits>
 #include <vector>
 
 #include "fmt/format.h"
@@ -27,7 +28,7 @@ std::optional<uint32_t> ParseRuleIndex(std::string_view value)
     return result;
 }
 
-std::optional<double> ParseRuleRadius(std::string_view value)
+std::optional<double> ParseNonnegativeMeters(std::string_view value)
 {
     if (value.empty())
     {
@@ -44,12 +45,12 @@ std::optional<double> ParseRuleRadius(std::string_view value)
     return result;
 }
 
+template <typename Value>
 std::string RulesHtml(
     const DomDownToolPreview::ExportComponent& component,
-    const std::vector<DownTool::FbxDistanceLodRule>& rules, bool texture)
+    const std::vector<DownTool::FbxDistanceRule<Value>>& rules, std::string_view mode,
+    std::string_view title, std::string_view valueLabel, bool enabled)
 {
-    const std::string mode = texture ? "texture" : "triangles";
-    const bool enabled = texture || component.exportElevation;
     const std::string disabled = enabled ? "" : " disabled";
     std::string html = fmt::format(
         "<div class=\"export-lod-section\"><div class=\"export-lod-head\">"
@@ -58,8 +59,7 @@ std::string RulesHtml(
         "title=\"添加距离档位\" aria-label=\"添加距离档位\"{}>&#43;</button></div>"
         "<div class=\"export-lod-columns\"><span>半径（米）</span><span>{}</span>"
         "<span></span></div>",
-        texture ? "贴图距离档位" : "面数距离档位", mode, component.id, disabled,
-        texture ? "贴图尺寸" : "三角面上限（0不限）");
+        title, mode, component.id, disabled, valueLabel);
     for (size_t index = 0; index < rules.size(); ++index)
     {
         const auto& rule = rules[index];
@@ -68,7 +68,7 @@ std::string RulesHtml(
             "<input id=\"export-act-lod-{}-radius__{}__{}\" type=\"number\" "
             "min=\"0\" step=\"1\" value=\"{}\" aria-label=\"半径（米）\"{}>",
             mode, component.id, index, rule.GetRadiusMeters(), disabled);
-        if (texture)
+        if (mode == "texture")
         {
             html += fmt::format(
                 "<select id=\"export-act-lod-texture-value__{}__{}\" "
@@ -83,10 +83,12 @@ std::string RulesHtml(
         else
         {
             html += fmt::format(
-                "<input id=\"export-act-lod-triangles-value__{}__{}\" type=\"number\" "
-                "min=\"0\" max=\"4294967295\" step=\"1\" value=\"{}\" "
-                "aria-label=\"三角面上限\"{}>",
-                component.id, index, rule.GetValue(), disabled);
+                "<input id=\"export-act-lod-{}-value__{}__{}\" type=\"number\" "
+                "{} value=\"{}\" aria-label=\"{}\"{}>",
+                mode, component.id, index,
+                mode == "triangles" ? "min=\"0\" max=\"4294967295\" step=\"1\""
+                                    : "min=\"0\" step=\"any\"",
+                rule.GetValue(), valueLabel, disabled);
         }
         html += fmt::format(
             "<button id=\"export-act-lod-{}-remove__{}__{}\" class=\"export-icon-button\" "
@@ -97,27 +99,11 @@ std::string RulesHtml(
     html += "</div>";
     return html;
 }
-}
 
-std::string DomDownToolPreview::ExportDistanceLodHtml(const ExportComponent& component)
+template <typename Value>
+void UpdateRules(std::vector<DownTool::FbxDistanceRule<Value>>& rules, Value defaultValue,
+                 std::string_view command, std::string_view rowIndex, std::string_view value)
 {
-    return RulesHtml(component, component.GetDistanceLod().GetTextureRules(), true) +
-        RulesHtml(component, component.GetDistanceLod().GetTriangleRules(), false);
-}
-
-bool DomDownToolPreview::UpdateExportDistanceLod(
-    ExportComponent& component, std::string_view verb,
-    std::string_view rowIndex, std::string_view value)
-{
-    const bool texture = verb.starts_with("lod-texture-");
-    const std::string_view prefix = texture ? "lod-texture-" : "lod-triangles-";
-    if (!verb.starts_with(prefix))
-    {
-        return false;
-    }
-    const std::string_view command = verb.substr(prefix.size());
-    auto settings = component.GetDistanceLod();
-    auto rules = texture ? settings.GetTextureRules() : settings.GetTriangleRules();
     if (command == "add")
     {
         double radius = 0.;
@@ -125,15 +111,14 @@ bool DomDownToolPreview::UpdateExportDistanceLod(
         {
             radius = std::max(radius, rule.GetRadiusMeters());
         }
-        rules.emplace_back(radius + 10000.,
-            texture ? std::min(component.textureSize, 2048u) : 10000u);
+        rules.emplace_back(radius + 10000., defaultValue);
     }
     else
     {
         const auto index = ParseRuleIndex(rowIndex);
         if (!index || *index >= rules.size())
         {
-            return true;
+            return;
         }
         if (command == "remove")
         {
@@ -141,30 +126,80 @@ bool DomDownToolPreview::UpdateExportDistanceLod(
         }
         else if (command == "radius")
         {
-            if (const auto radius = ParseRuleRadius(value))
+            if (const auto radius = ParseNonnegativeMeters(value))
             {
                 rules[*index].SetRadiusMeters(*radius);
             }
         }
         else if (command == "value")
         {
-            if (const auto number = ParseRuleIndex(value))
+            if constexpr (std::is_floating_point_v<Value>)
+            {
+                // 空值和非法输入由提交校验提示，避免沿用编辑前的误差。
+                rules[*index].SetValue(ParseNonnegativeMeters(value).value_or(0.));
+            }
+            else if (const auto number = ParseRuleIndex(value))
             {
                 rules[*index].SetValue(*number);
             }
         }
-        else
-        {
-            return false;
-        }
     }
-    if (texture)
+}
+}
+
+std::string DomDownToolPreview::ExportDistanceLodHtml(const ExportComponent& component)
+{
+    const auto& lod = component.GetDistanceLod();
+    std::string html = RulesHtml(component, lod.GetTextureRules(), "texture", "贴图距离档位",
+                                 "贴图尺寸", true);
+    html += RulesHtml(component, lod.GetTriangleRules(), "triangles", "面数距离档位",
+                      "三角面上限（0不限）", component.exportElevation);
+    if (component.exportElevation && component.shape != DownTool::FbxPlanetShape::Plane)
     {
+        html += RulesHtml(component, lod.GetSphereErrorRules(), "error", "球面误差距离档位",
+                          "允许误差（米）", true);
+        html += "<p class=\"export-hint\">从指定半径起使用该误差，未匹配时为 0.5 米。</p>";
+    }
+    return html;
+}
+
+bool DomDownToolPreview::UpdateExportDistanceLod(
+    ExportComponent& component, std::string_view verb,
+    std::string_view rowIndex, std::string_view value)
+{
+    const auto separator = verb.rfind('-');
+    if (separator == std::string_view::npos)
+    {
+        return false;
+    }
+    const auto group = verb.substr(0, separator);
+    const auto command = verb.substr(separator + 1);
+    if (command != "add" && command != "remove" && command != "radius" && command != "value")
+    {
+        return false;
+    }
+    auto settings = component.GetDistanceLod();
+    if (group == "lod-texture")
+    {
+        auto rules = settings.GetTextureRules();
+        UpdateRules(rules, std::min(component.textureSize, 2048u), command, rowIndex, value);
         settings.SetTextureRules(rules);
+    }
+    else if (group == "lod-triangles")
+    {
+        auto rules = settings.GetTriangleRules();
+        UpdateRules(rules, 10000u, command, rowIndex, value);
+        settings.SetTriangleRules(rules);
+    }
+    else if (group == "lod-error")
+    {
+        auto rules = settings.GetSphereErrorRules();
+        UpdateRules(rules, DownTool::kDefaultSphereErrorMeters, command, rowIndex, value);
+        settings.SetSphereErrorRules(rules);
     }
     else
     {
-        settings.SetTriangleRules(rules);
+        return false;
     }
     component.SetDistanceLod(settings);
     return true;

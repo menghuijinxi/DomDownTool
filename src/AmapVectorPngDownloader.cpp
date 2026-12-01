@@ -1206,7 +1206,13 @@ DownTool::AmapVectorPngRenderResult DownTool::AmapVectorPngDownloader::Render(
         GetPostProcessMergedImageEnabled() ||
         GetPostProcessFbxEnabled())
     {
+        downloadError_.clear();
         RunPostProcess();
+        if (!GetDownloadError().empty())
+        {
+            result.error = GetDownloadError();
+            return result;
+        }
     }
 
     if (GetPostProcessFbxEnabled() && scaledOptions.exportBuildingsToFbx)

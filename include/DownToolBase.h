@@ -280,6 +280,10 @@ namespace DownTool
 
 		bool GeneratePostProcessFbx(bool postProcessTilesAvailable) const;
 
+        struct FbxTileLayout;
+        bool GenerateFbxMeshes(FbxTileLayout& layout) const;
+        bool GenerateFbxTextures(const FbxTileLayout& layout) const;
+
 		cv::Mat ReadPostProcessMaxZoomTile(const Tile& targetTile) const;
 
 		cv::Mat ReadPostProcessTileRegion(

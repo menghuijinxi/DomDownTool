@@ -5,14 +5,16 @@
 #include <limits>
 #include <set>
 #include <string_view>
+#include <type_traits>
 
 #include "nlohmann/json.hpp"
 
 namespace
 {
-uint32_t ResolveRule(
-    const std::vector<DownTool::FbxDistanceLodRule>& rules,
-    double distanceMeters, uint32_t fallback)
+template <typename Value>
+Value ResolveRule(
+    const std::vector<DownTool::FbxDistanceRule<Value>>& rules,
+    double distanceMeters, Value fallback)
 {
     double selectedRadius = -1.;
     for (const auto& rule : rules)
@@ -27,7 +29,8 @@ uint32_t ResolveRule(
     return fallback;
 }
 
-std::string ValidateRadii(const std::vector<DownTool::FbxDistanceLodRule>& rules)
+template <typename Value>
+std::string ValidateRadii(const std::vector<DownTool::FbxDistanceRule<Value>>& rules)
 {
     std::set<double> radii;
     for (const auto& rule : rules)
@@ -44,8 +47,9 @@ std::string ValidateRadii(const std::vector<DownTool::FbxDistanceLodRule>& rules
     return {};
 }
 
+template <typename Value>
 nlohmann::json RulesToJson(
-    const std::vector<DownTool::FbxDistanceLodRule>& rules, std::string_view valueName)
+    const std::vector<DownTool::FbxDistanceRule<Value>>& rules, std::string_view valueName)
 {
     auto array = nlohmann::json::array();
     for (const auto& rule : rules)
@@ -57,10 +61,11 @@ nlohmann::json RulesToJson(
     return array;
 }
 
-std::optional<std::vector<DownTool::FbxDistanceLodRule>> RulesFromJson(
+template <typename Value>
+std::optional<std::vector<DownTool::FbxDistanceRule<Value>>> RulesFromJson(
     const nlohmann::json& json, std::string_view key, std::string_view valueName)
 {
-    std::vector<DownTool::FbxDistanceLodRule> rules;
+    std::vector<DownTool::FbxDistanceRule<Value>> rules;
     const auto found = json.find(key);
     if (found == json.end())
     {
@@ -84,12 +89,19 @@ std::optional<std::vector<DownTool::FbxDistanceLodRule>> RulesFromJson(
             return std::nullopt;
         }
         const double number = value->get<double>();
-        if (!std::isfinite(number) || number < 0. ||
-            number > std::numeric_limits<uint32_t>::max() || std::floor(number) != number)
+        if constexpr (std::is_integral_v<Value>)
+        {
+            if (!std::isfinite(number) || number < 0. ||
+                number > std::numeric_limits<Value>::max() || std::floor(number) != number)
+            {
+                return std::nullopt;
+            }
+        }
+        else if (!std::isfinite(number) || number <= 0.)
         {
             return std::nullopt;
         }
-        rules.emplace_back(radius->get<double>(), static_cast<uint32_t>(number));
+        rules.emplace_back(radius->get<double>(), static_cast<Value>(number));
     }
     return rules;
 }
@@ -108,11 +120,16 @@ uint32_t DownTool::FbxDistanceLod::ResolveMaximumTriangles(
     return ResolveRule(triangleRules_, distanceMeters, baseBudget);
 }
 
+double DownTool::FbxDistanceLod::ResolveSphereErrorMeters(double distanceMeters) const
+{
+    return ResolveRule(sphereErrorRules_, distanceMeters, kDefaultSphereErrorMeters);
+}
+
 std::string DownTool::FbxDistanceLod::Validate() const
 {
-    for (const auto* rules : {&textureRules_, &triangleRules_})
+    for (const auto& error : {ValidateRadii(textureRules_), ValidateRadii(triangleRules_),
+                              ValidateRadii(sphereErrorRules_)})
     {
-        const std::string error = ValidateRadii(*rules);
         if (!error.empty())
         {
             return error;
@@ -133,6 +150,13 @@ std::string DownTool::FbxDistanceLod::Validate() const
             return "距离档位的三角面上限必须为 0（不限）或至少 2。";
         }
     }
+    for (const auto& rule : sphereErrorRules_)
+    {
+        if (!std::isfinite(rule.GetValue()) || rule.GetValue() <= 0.)
+        {
+            return "球面允许误差必须是大于 0 的有限米数。";
+        }
+    }
     return {};
 }
 
@@ -148,7 +172,8 @@ nlohmann::json DownTool::FbxDistanceLodToJson(const FbxDistanceLod& settings)
 {
     return {
         {"textureRules", RulesToJson(settings.GetTextureRules(), "textureSize")},
-        {"triangleRules", RulesToJson(settings.GetTriangleRules(), "maximumTriangles")}};
+        {"triangleRules", RulesToJson(settings.GetTriangleRules(), "maximumTriangles")},
+        {"sphereErrorRules", RulesToJson(settings.GetSphereErrorRules(), "maximumErrorMeters")}};
 }
 
 std::optional<DownTool::FbxDistanceLod> DownTool::FbxDistanceLodFromJson(
@@ -158,14 +183,16 @@ std::optional<DownTool::FbxDistanceLod> DownTool::FbxDistanceLodFromJson(
     {
         return std::nullopt;
     }
-    const auto textures = RulesFromJson(json, "textureRules", "textureSize");
-    const auto triangles = RulesFromJson(json, "triangleRules", "maximumTriangles");
-    if (!textures || !triangles)
+    const auto textures = RulesFromJson<uint32_t>(json, "textureRules", "textureSize");
+    const auto triangles = RulesFromJson<uint32_t>(json, "triangleRules", "maximumTriangles");
+    const auto errors = RulesFromJson<double>(json, "sphereErrorRules", "maximumErrorMeters");
+    if (!textures || !triangles || !errors)
     {
         return std::nullopt;
     }
     FbxDistanceLod settings;
     settings.SetTextureRules(*textures);
     settings.SetTriangleRules(*triangles);
+    settings.SetSphereErrorRules(*errors);
     return settings;
 }

@@ -12,6 +12,7 @@ namespace
 bool RunTest()
 {
     using postprocess_test::Require;
+    using DomDownToolPreview::ExportDistanceLodHtml;
     auto settings = DownTool::DefaultFbxDistanceLod();
     if (!Require(settings.Validate().empty(), "default distance rules are invalid"))
     {
@@ -38,11 +39,16 @@ bool RunTest()
     }
     settings.SetTextureRules({{30000., 1024}, {10000., 2048}});
     settings.SetTriangleRules({{20000., 0}, {5000., 128}});
+    settings.SetSphereErrorRules({{30000., 3.25}, {10000., 1.}});
     const auto saved = DownTool::FbxDistanceLodToJson(settings);
     const auto restored = DownTool::FbxDistanceLodFromJson(saved);
     if (!Require(settings.ResolveTextureSize(15000., 4096) == 2048 &&
             settings.ResolveMaximumTriangles(6000., 64) == 128 &&
             settings.ResolveMaximumTriangles(25000., 64) == 0 &&
+            settings.ResolveSphereErrorMeters(9999.) == 0.5 &&
+            settings.ResolveSphereErrorMeters(10000.) == 1. &&
+            settings.ResolveSphereErrorMeters(29999.) == 1. &&
+            settings.ResolveSphereErrorMeters(30000.) == 3.25 &&
             restored && *restored == settings,
             "unsorted or independent rules did not survive JSON round trip"))
     {
@@ -50,7 +56,7 @@ bool RunTest()
     }
     const auto old = DownTool::FbxDistanceLodFromJson(nlohmann::json::object());
     if (!Require(old && old->GetTextureRules().empty() &&
-            old->GetTriangleRules().empty() &&
+            old->GetTriangleRules().empty() && old->ResolveSphereErrorMeters(50000.) == 0.5 &&
             old->ResolveTextureSize(50000., 4096) == 4096 &&
             old->ResolveMaximumTriangles(50000., 64) == 64,
             "missing rule arrays changed legacy settings"))
@@ -59,6 +65,8 @@ bool RunTest()
     }
     for (const auto& malformed : {
              R"({"textureRules":true})",
+             R"({"sphereErrorRules":[{"radiusMeters":0,"maximumErrorMeters":0}]})",
+             R"({"sphereErrorRules":[{"radiusMeters":0,"maximumErrorMeters":"1"}]})",
              R"({"triangleRules":[{"radiusMeters":10000,"maximumTriangles":-1}]})",
              R"({"textureRules":[{"radiusMeters":"10000","textureSize":1024}]})",
              R"({"textureRules":[{"radiusMeters":10000,"textureSize":1024.5}]})",
@@ -86,6 +94,19 @@ bool RunTest()
     {
         return false;
     }
+    settings.SetTriangleRules({});
+    settings.SetSphereErrorRules({{0., 0.25}});
+    if (!Require(settings.Validate().empty() && settings.ResolveSphereErrorMeters(0.) == 0.25 &&
+            settings.ResolveSphereErrorMeters(50000.) == 0.25,
+            "zero-radius error rule did not apply across the export"))
+    {
+        return false;
+    }
+    settings.SetSphereErrorRules({{0., std::numeric_limits<double>::infinity()}});
+    if (!Require(!settings.Validate().empty(), "non-finite tolerance was accepted"))
+    {
+        return false;
+    }
     DomDownToolPreview::ExportComponent component;
     component.id = "c-base";
     component.kind = DomDownToolPreview::ExportComponentKind::BasePlate;
@@ -103,6 +124,28 @@ bool RunTest()
             component.GetDistanceLod().GetTriangleRules()[0].GetValue() == 0 &&
             component.GetDistanceLod().GetTriangleRules()[0].GetRadiusMeters() == 10000.,
             "UI edits mixed texture and triangle arrays or failed to add a rule"))
+    {
+        return false;
+    }
+    UpdateExportDistanceLod(component, "lod-error-add", "", "");
+    UpdateExportDistanceLod(component, "lod-error-radius", "0", "7500");
+    UpdateExportDistanceLod(component, "lod-error-value", "0", "0");
+    if (!Require(!component.GetDistanceLod().Validate().empty(), "UI accepted zero tolerance"))
+    {
+        return false;
+    }
+    UpdateExportDistanceLod(component, "lod-error-value", "0", "1.25");
+    if (!Require(component.GetDistanceLod().Validate().empty() &&
+            component.GetDistanceLod().ResolveSphereErrorMeters(7500.) == 1.25 &&
+            component.GetDistanceLod().ResolveMaximumTriangles(7500., 64) == 64 &&
+            ExportDistanceLodHtml(component).find("lod-error-value__c-base__0") != std::string::npos,
+            "UI did not apply an independent fractional sphere error band"))
+    {
+        return false;
+    }
+    UpdateExportDistanceLod(component, "lod-error-remove", "0", "");
+    if (!Require(component.GetDistanceLod().ResolveSphereErrorMeters(7500.) == 0.5,
+                 "removing the error band did not restore legacy tolerance"))
     {
         return false;
     }
