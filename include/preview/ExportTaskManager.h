@@ -520,9 +520,19 @@ class ExportTaskManager
     void LoadRecords();
 
     static std::optional<ExportTaskRecord> ReadTaskSnapshot(
-        const std::filesystem::path& taskDirectory);
+        const std::filesystem::path& taskDirectory, bool& needsSnapshot);
+
+    static std::optional<ExportTaskRecord> ReadTaskDirectory(
+        const std::filesystem::path& directory, bool& needsSnapshot);
 
     bool SaveRecords(bool force, std::string_view changedTaskId = {});
+
+    // 调用方持有 recordsFileMutex_，可将改名、入队和目录发布与持久化串行化。
+    bool SaveLockedRecords(bool force, std::string_view changedTaskId = {});
+
+    std::optional<std::filesystem::path> WriteTaskSnapshot(const ExportTaskRecord& record) const;
+    std::filesystem::path FallbackRecordRoot() const;
+    bool WritePathIndex(const std::vector<std::filesystem::path>& directories);
 
     void NotifyChanged() const;
 
@@ -534,6 +544,10 @@ class ExportTaskManager
     mutable std::mutex mutex_;
     std::mutex recordsFileMutex_;
     bool preserveDamagedIndex_ = false;
+    // 由 recordsFileMutex_ 保护。暂时离线的目录在其他任务更新时仍保留在索引中。
+    std::map<std::string, std::filesystem::path> recordDirectories_;
+    std::vector<std::filesystem::path> unavailableDirectories_;
+    std::optional<std::vector<std::filesystem::path>> savedDirectories_;
     std::condition_variable condition_;
     std::vector<ExportTaskRecord> records_;
     std::deque<QueuedExport> queue_;

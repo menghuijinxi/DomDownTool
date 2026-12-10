@@ -30,6 +30,7 @@
 #include "skui_win32_event_adapter.h"
 
 #include "preview/PreviewController.h"
+#include "ExportTaskStorageTestSupport.h"
 #include "ShapefileTestSupport.h"
 
 namespace
@@ -2584,21 +2585,20 @@ bool TestTaskActions(HWND window, const std::filesystem::path& testRoot)
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
     do
     {
-        std::ifstream input(recordsPath);
-        persisted = Json::parse(input, nullptr, false);
-        if (persisted.is_object() && persisted["tasks"].size() == 1 &&
-            persisted["tasks"][0]["state"] == "failed" &&
-            persisted["tasks"][0]["configuration"]["radiusMeters"] == 40000.)
+        persisted = export_task_test::ReadIndexedTasks(recordsPath);
+        if (persisted.is_array() && persisted.size() == 1 &&
+            persisted[0]["state"] == "failed" &&
+            persisted[0]["configuration"]["radiusMeters"] == 40000.)
         {
             break;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     } while (std::chrono::steady_clock::now() < deadline);
-    if (!Require(persisted.is_object() && persisted["tasks"].size() == 1 &&
-                     persisted["tasks"][0]["id"] == "task-ui" &&
-                     persisted["tasks"][0]["title"] == "北京外围地形 <修改后>" &&
-                     persisted["tasks"][0]["outputPath"] == task["outputPath"] &&
-                     persisted["tasks"][0]["configuration"]["radiusMeters"] == 40000.,
+    if (!Require(persisted.is_array() && persisted.size() == 1 &&
+                     persisted[0]["id"] == "task-ui" &&
+                     persisted[0]["title"] == "北京外围地形 <修改后>" &&
+                     persisted[0]["outputPath"] == task["outputPath"] &&
+                     persisted[0]["configuration"]["radiusMeters"] == 40000.,
                  "提交修改新增了任务或改变了输出目录"))
     {
         return false;
@@ -2643,15 +2643,12 @@ bool TestTaskActions(HWND window, const std::filesystem::path& testRoot)
     {
         return false;
     }
-    const auto readRecords = [&] {
-        std::ifstream input(recordsPath);
-        return Json::parse(input, nullptr, false);
-    };
+    const auto readRecords = [&] { return export_task_test::ReadIndexedTasks(recordsPath); };
     persisted = readRecords();
-    if (!Require(persisted["tasks"].size() == 2 &&
-                     persisted["tasks"][0]["title"] == "北京外围地形 <副本>" &&
-                     persisted["tasks"][0]["id"] != "task-ui" &&
-                     persisted["tasks"][1]["title"] == "北京外围地形 <修改后>",
+    if (!Require(persisted.size() == 2 &&
+                     persisted[0]["title"] == "北京外围地形 <副本>" &&
+                     persisted[0]["id"] != "task-ui" &&
+                     persisted[1]["title"] == "北京外围地形 <修改后>",
                  "新建副本没有保存自定义名称或修改了原任务") ||
         !click("tasks-new-export") || !click("export-task-name"))
     {
@@ -2675,8 +2672,8 @@ bool TestTaskActions(HWND window, const std::filesystem::path& testRoot)
         return false;
     }
     persisted = readRecords();
-    if (!Require(persisted["tasks"].size() == 3 &&
-                     persisted["tasks"][0]["title"] == "新建地形与建筑",
+    if (!Require(persisted.size() == 3 &&
+                     persisted[0]["title"] == "新建地形与建筑",
                  "正常创建导出任务没有保存输入的名称") ||
         !click("tasks-new-export") || !click("export-output"))
     {
@@ -2693,9 +2690,9 @@ bool TestTaskActions(HWND window, const std::filesystem::path& testRoot)
         return false;
     }
     persisted = readRecords();
-    if (!Require(persisted["tasks"].size() == 4 &&
-                     persisted["tasks"][0]["title"].get<std::string>().starts_with("z") &&
-                     persisted["tasks"][0]["title"].get<std::string>().find("20000 米") !=
+    if (!Require(persisted.size() == 4 &&
+                     persisted[0]["title"].get<std::string>().starts_with("z") &&
+                     persisted[0]["title"].get<std::string>().find("20000 米") !=
                          std::string::npos,
                  "新建任务没有清除上次名称或留空时没有自动命名"))
     {

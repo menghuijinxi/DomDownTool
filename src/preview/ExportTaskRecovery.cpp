@@ -107,6 +107,23 @@ std::optional<ExportTaskRecord> readConversionRecord(const std::filesystem::path
 }
 } // namespace
 
+std::optional<ExportTaskRecord> ExportTaskManager::ReadTaskDirectory(
+    const std::filesystem::path& directory, bool& needsSnapshot)
+{
+    needsSnapshot = false;
+    if (auto record = ReadTaskSnapshot(directory, needsSnapshot))
+    {
+        return record;
+    }
+    auto legacy = readConversionRecord(directory);
+    if (legacy)
+    {
+        legacy->outputPath = pathToUtf8(directory);
+        needsSnapshot = true;
+    }
+    return legacy;
+}
+
 bool ExportTaskManager::ScanExistingTasks(const std::filesystem::path& directory,
                                           std::string& message)
 {
@@ -122,55 +139,75 @@ bool ExportTaskManager::ScanExistingTasks(const std::filesystem::path& directory
         root = root.parent_path();
     }
     const auto taskFolder = std::filesystem::u8path("导出任务");
-    if (root.filename() != taskFolder)
+    const auto fallbackRoot = FallbackRecordRoot();
+    std::vector<std::filesystem::path> roots;
+    if (root.filename() == taskFolder || root == fallbackRoot)
     {
-        root /= taskFolder;
+        roots.push_back(root);
     }
-    std::filesystem::directory_iterator entry(root, error);
-    if (error)
+    else
     {
-        message = "无法打开“导出任务”目录，请选择原导出根目录或其“导出任务”子目录。";
-        return false;
+        if (root == fallbackRoot.parent_path() && std::filesystem::is_directory(fallbackRoot, error))
+        {
+            roots.push_back(fallbackRoot);
+        }
+        if (std::filesystem::is_directory(root / taskFolder, error) || roots.empty())
+        {
+            roots.insert(roots.begin(), root / taskFolder);
+        }
     }
-
     size_t skipped = 0;
-    std::vector<ExportTaskRecord> found;
-    for (; entry != std::filesystem::directory_iterator{}; entry.increment(error))
+    std::unique_lock fileLock(recordsFileMutex_);
+    struct LocatedTask
     {
-        std::error_code typeError;
-        if (!std::filesystem::is_directory(entry->symlink_status(typeError)))
-        {
-            skipped += typeError ? 1 : 0;
-            continue;
-        }
-        const auto& path = entry->path();
-        if (path.filename().native().find(L".rebuild-") != std::wstring::npos)
-        {
-            ++skipped;
-            continue;
-        }
-        auto record = ReadTaskSnapshot(path);
-        if (!record)
-        {
-            record = readConversionRecord(path);
-        }
-        if (!record)
-        {
-            ++skipped;
-            continue;
-        }
-        // 目录可能已迁移，后续打开、重新下载和删除始终以这次找到的位置为准。
-        record->outputPath = pathToUtf8(path);
-        if (record->configuration)
-        {
-            record->configuration->outputRoot = root.parent_path();
-        }
-        found.push_back(std::move(*record));
-    }
-    if (error)
+        ExportTaskRecord record;
+        std::filesystem::path savedDirectory;
+    };
+    std::vector<LocatedTask> found;
+    for (const auto& scanRoot : roots)
     {
-        message = "读取任务目录失败：" + error.message();
-        return false;
+        std::filesystem::directory_iterator entry(scanRoot, error);
+        if (error)
+        {
+            message = "无法打开任务目录：" + pathToUtf8(scanRoot);
+            return false;
+        }
+        for (; entry != std::filesystem::directory_iterator{}; entry.increment(error))
+        {
+            std::error_code typeError;
+            if (!std::filesystem::is_directory(entry->symlink_status(typeError)))
+            {
+                skipped += typeError ? 1 : 0;
+                continue;
+            }
+            const auto& path = entry->path();
+            bool needsSnapshot = false;
+            if (path.filename().native().find(L".rebuild-") == std::wstring::npos)
+            {
+                if (auto record = ReadTaskDirectory(path, needsSnapshot))
+                {
+                    // 手工扫描只确认当前目录。旧记录里可能还列有其他盘上的同 ID 路径。
+                    if (scanRoot != fallbackRoot && record->outputPath.find("；") != std::string::npos)
+                    {
+                        record->outputPath = pathToUtf8(path);
+                        if (record->configuration)
+                        {
+                            record->configuration->outputRoot = scanRoot.parent_path();
+                        }
+                        needsSnapshot = true;
+                    }
+                    found.push_back({std::move(*record),
+                                     needsSnapshot ? std::filesystem::path{} : path});
+                    continue;
+                }
+            }
+            ++skipped;
+        }
+        if (error)
+        {
+            message = "读取任务目录失败：" + pathToUtf8(scanRoot);
+            return false;
+        }
     }
     size_t added = 0;
     {
@@ -180,10 +217,14 @@ bool ExportTaskManager::ScanExistingTasks(const std::filesystem::path& directory
         {
             knownIds.insert(record.id);
         }
-        for (auto& record : found)
+        for (auto& [record, savedDirectory] : found)
         {
             if (knownIds.insert(record.id).second)
             {
+                if (!savedDirectory.empty())
+                {
+                    recordDirectories_[record.id] = savedDirectory;
+                }
                 records_.push_back(std::move(record));
                 ++added;
             }
@@ -195,7 +236,8 @@ bool ExportTaskManager::ScanExistingTasks(const std::filesystem::path& directory
                              { return left.createdAt > right.createdAt; });
         }
     }
-    const bool saved = found.empty() || SaveRecords(true);
+    const bool saved = found.empty() || SaveLockedRecords(true);
+    fileLock.unlock();
     message = fmt::format("找回 {} 个任务，{} 个已在列表中，跳过 {} 个目录。",
                           added, found.size() - added, skipped);
     if (!saved)

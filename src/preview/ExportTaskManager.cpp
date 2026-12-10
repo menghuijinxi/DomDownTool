@@ -1949,15 +1949,24 @@ std::string DomDownToolPreview::ExportTaskManager::Enqueue(const ExportConfigura
         record.finishedAt = CurrentTimeText();
         record.error = recordError;
     }
+    std::unique_lock fileLock(recordsFileMutex_);
     {
         const std::lock_guard lock(mutex_);
         records_.insert(records_.begin(), record);
-        if (recordWritten)
-        {
-            queue_.push_back(QueuedExport{taskId, configuration});
-        }
     }
-    SaveRecords(true, taskId);
+    if (!SaveLockedRecords(true, taskId))
+    {
+        const std::lock_guard lock(mutex_);
+        std::erase_if(records_, [&](const auto& item) { return item.id == taskId; });
+        error = "无法保存任务记录或路径索引，请检查输出目录和 cache 的写入权限。";
+        return {};
+    }
+    if (recordWritten)
+    {
+        const std::lock_guard lock(mutex_);
+        queue_.push_back(QueuedExport{taskId, configuration});
+    }
+    fileLock.unlock();
     condition_.notify_one();
     NotifyChanged();
     return taskId;
@@ -1979,6 +1988,8 @@ bool DomDownToolPreview::ExportTaskManager::Restart(std::string_view taskId,
             return false;
         }
     }
+    std::unique_lock fileLock(recordsFileMutex_);
+    ExportTaskRecord previous;
     {
         const std::lock_guard lock(mutex_);
         const auto record =
@@ -2000,6 +2011,7 @@ bool DomDownToolPreview::ExportTaskManager::Restart(std::string_view taskId,
         updated.executionRootOverride.clear();
         updated.geoJsonOutputFileOverride.clear();
         updated.buildingFbxOutputOverride.clear();
+        previous = *record;
         if (taskTitle)
         {
             record->title = *taskTitle;
@@ -2013,9 +2025,27 @@ bool DomDownToolPreview::ExportTaskManager::Restart(std::string_view taskId,
         record->total = 0;
         record->finishedAt.clear();
         record->error.clear();
-        queue_.push_back(QueuedExport{record->id, std::move(updated), true});
     }
-    SaveRecords(true, taskId);
+    const bool saved = SaveLockedRecords(true, taskId);
+    if (!saved)
+    {
+        {
+            const std::lock_guard lock(mutex_);
+            *std::ranges::find(records_, taskId, &ExportTaskRecord::id) = previous;
+        }
+        error = "无法保存修改后的任务记录，重新下载未开始。";
+        if (!WriteTaskSnapshot(previous))
+        {
+            error += "请检查任务目录的写入权限。";
+        }
+        return false;
+    }
+    {
+        const std::lock_guard lock(mutex_);
+        const auto record = std::ranges::find(records_, taskId, &ExportTaskRecord::id);
+        queue_.push_back(QueuedExport{record->id, *record->configuration, true});
+    }
+    fileLock.unlock();
     condition_.notify_one();
     NotifyChanged();
     return true;
@@ -2030,6 +2060,8 @@ bool DomDownToolPreview::ExportTaskManager::Rename(std::string_view taskId, std:
     {
         return false;
     }
+    std::unique_lock fileLock(recordsFileMutex_);
+    std::string previousTitle;
     {
         const std::lock_guard lock(mutex_);
         const auto record =
@@ -2040,15 +2072,32 @@ bool DomDownToolPreview::ExportTaskManager::Rename(std::string_view taskId, std:
             error = "任务不存在，无法重命名。";
             return false;
         }
-        record->title = *taskTitle;
+        previousTitle = std::exchange(record->title, *taskTitle);
     }
-    SaveRecords(true, taskId);
+    if (!SaveLockedRecords(true, taskId))
+    {
+        ExportTaskRecord previous;
+        {
+            const std::lock_guard lock(mutex_);
+            const auto record = std::ranges::find(records_, taskId, &ExportTaskRecord::id);
+            record->title = std::move(previousTitle);
+            previous = *record;
+        }
+        error = "无法保存任务名称。";
+        if (!WriteTaskSnapshot(previous))
+        {
+            error += "请检查任务记录目录的写入权限。";
+        }
+        return false;
+    }
+    fileLock.unlock();
     NotifyChanged();
     return true;
 }
 
 bool DomDownToolPreview::ExportTaskManager::Cancel(std::string_view taskId)
 {
+    std::unique_lock fileLock(recordsFileMutex_);
     bool changed = false;
     std::optional<ExportConfiguration> queuedConfiguration;
     {
@@ -2101,7 +2150,8 @@ bool DomDownToolPreview::ExportTaskManager::Cancel(std::string_view taskId)
             WriteTaskRecordFiles(
                 *queuedConfiguration, std::string(taskId), "已取消", "任务已取消", recordError);
         }
-        SaveRecords(true, taskId);
+        SaveLockedRecords(true, taskId);
+        fileLock.unlock();
         NotifyChanged();
     }
     return changed;
@@ -2109,6 +2159,7 @@ bool DomDownToolPreview::ExportTaskManager::Cancel(std::string_view taskId)
 
 bool DomDownToolPreview::ExportTaskManager::RemoveFinished(std::string_view taskId)
 {
+    std::unique_lock fileLock(recordsFileMutex_);
     {
         const std::lock_guard lock(mutex_);
         const auto record = std::find_if(
@@ -2120,14 +2171,16 @@ bool DomDownToolPreview::ExportTaskManager::RemoveFinished(std::string_view task
         }
         records_.erase(record);
     }
-    SaveRecords(true);
+    const bool saved = SaveLockedRecords(true);
+    fileLock.unlock();
     NotifyChanged();
-    return true;
+    return saved;
 }
 
 bool DomDownToolPreview::ExportTaskManager::DeleteFinishedOutput(
     std::string_view taskId, std::string& error)
 {
+    std::unique_lock fileLock(recordsFileMutex_);
     ExportTaskRecord record;
     {
         const std::lock_guard lock(mutex_);
@@ -2159,16 +2212,31 @@ bool DomDownToolPreview::ExportTaskManager::DeleteFinishedOutput(
             return false;
         }
     }
-    if (!RemoveFinished(taskId))
+    const auto fallback = FallbackRecordRoot() / outputPaths->front().filename();
+    std::error_code removeError;
+    std::filesystem::remove(fallback / kTaskSnapshotName, removeError);
+    if (removeError && removeError != std::errc::no_such_file_or_directory)
     {
-        error = "导出文件已删除，但任务记录状态已变化，无法移除记录。";
+        error = "无法删除缓存中的任务记录：" + PathToUtf8(fallback);
         return false;
     }
+    {
+        const std::lock_guard lock(mutex_);
+        std::erase_if(records_, [&](const auto& item) { return item.id == taskId; });
+    }
+    if (!SaveLockedRecords(true))
+    {
+        error = "导出文件已删除，但任务路径索引写入失败。";
+        return false;
+    }
+    fileLock.unlock();
+    NotifyChanged();
     return true;
 }
 
 void DomDownToolPreview::ExportTaskManager::ClearFinished()
 {
+    std::unique_lock fileLock(recordsFileMutex_);
     {
         const std::lock_guard lock(mutex_);
         records_.erase(std::remove_if(
@@ -2179,7 +2247,8 @@ void DomDownToolPreview::ExportTaskManager::ClearFinished()
                            }),
                        records_.end());
     }
-    SaveRecords(true);
+    SaveLockedRecords(true);
+    fileLock.unlock();
     NotifyChanged();
 }
 
@@ -2218,7 +2287,7 @@ void DomDownToolPreview::ExportTaskManager::WorkerLoop()
             record->state = ExportTaskState::Running;
             record->stage = "准备导出";
         }
-        SaveRecords(true);
+        SaveRecords(true, queuedExport.taskId);
         NotifyChanged();
 
         std::string error;
@@ -2304,7 +2373,28 @@ bool DomDownToolPreview::ExportTaskManager::RunReplacementExport(const QueuedExp
             if (succeeded)
             {
                 UpdateProgress(queuedExport.taskId, "正在更新导出文件", 0.99, 0, 0);
-                succeeded = PublishTaskOutput(taskRoot, stagingRoot, error);
+                // 名称和配置随新产物一起发布，即使替换后立即退出也能从任务目录恢复。
+                const std::lock_guard fileLock(recordsFileMutex_);
+                ExportTaskRecord published;
+                {
+                    const std::lock_guard lock(mutex_);
+                    published = *std::ranges::find(records_, queuedExport.taskId,
+                                                   &ExportTaskRecord::id);
+                }
+                published.state = ExportTaskState::Succeeded;
+                published.stage = ExportTaskStateName(published.state);
+                published.finishedAt = CurrentTimeText();
+                published.progress = 1.;
+                succeeded = WriteRecordJson(stagingRoot / kTaskSnapshotName,
+                                            TaskRecordToJson(published));
+                if (succeeded)
+                {
+                    succeeded = PublishTaskOutput(taskRoot, stagingRoot, error);
+                }
+                else
+                {
+                    error = "无法在新结果目录中保存任务记录。";
+                }
             }
         }
     }
@@ -3505,7 +3595,7 @@ void DomDownToolPreview::ExportTaskManager::UpdateProgress(
     {
         return;
     }
-    SaveRecords(false);
+    SaveRecords(false, taskId);
     NotifyChanged();
 }
 
@@ -3530,7 +3620,19 @@ void DomDownToolPreview::ExportTaskManager::FinishTask(
             record->progress = 1.;
         }
     }
-    SaveRecords(true, taskId);
+    if (!SaveRecords(true, taskId))
+    {
+        const std::lock_guard lock(mutex_);
+        const auto record = std::ranges::find(records_, taskId, &ExportTaskRecord::id);
+        if (record != records_.end())
+        {
+            if (!record->error.empty())
+            {
+                record->error += "；";
+            }
+            record->error += "最终任务记录写入失败，请检查任务目录的写入权限。";
+        }
+    }
     NotifyChanged();
 }
 
@@ -3564,20 +3666,56 @@ void DomDownToolPreview::ExportTaskManager::LoadRecords()
         preserveDamagedIndex_ = true;
         return;
     }
-    bool recordsChanged = false;
+    std::vector<std::filesystem::path> indexedPaths;
+    bool migrate = root.value("version", Json{}) != 2;
+    std::set<std::string> loadedIds;
     for (const Json& item : *tasks)
     {
         ExportTaskRecord record;
         try
         {
-            record = ReadTaskRecord(item);
+            if (item.is_string())
+            {
+                const auto path = std::filesystem::u8path(item.get<std::string>()).lexically_normal();
+                if (path.filename().empty() ||
+                    (path.parent_path().filename() != std::filesystem::u8path("导出任务") &&
+                     path.parent_path() != FallbackRecordRoot()))
+                {
+                    preserveDamagedIndex_ = true;
+                    continue;
+                }
+                indexedPaths.push_back(path);
+                bool needsSnapshot = false;
+                auto stored = ReadTaskDirectory(path, needsSnapshot);
+                if (!stored)
+                {
+                    unavailableDirectories_.push_back(path);
+                    continue;
+                }
+                record = std::move(*stored);
+                if (!needsSnapshot)
+                {
+                    recordDirectories_.try_emplace(record.id, path);
+                }
+                migrate = migrate || needsSnapshot;
+            }
+            else
+            {
+                // 旧索引中的最后一次改名可能尚未写入本地记录，迁移以旧索引为准。
+                record = ReadTaskRecord(item);
+                if (item.contains("configuration") && !record.configuration)
+                {
+                    preserveDamagedIndex_ = true;
+                }
+                migrate = true;
+            }
         }
         catch (const Json::exception&)
         {
             preserveDamagedIndex_ = true;
             continue;
         }
-        if (record.id.empty())
+        if (record.id.empty() || !loadedIds.insert(record.id).second)
         {
             preserveDamagedIndex_ = true;
             continue;
@@ -3585,18 +3723,26 @@ void DomDownToolPreview::ExportTaskManager::LoadRecords()
         if (!IsFinishedState(record.state))
         {
             MarkInterrupted(record);
-            recordsChanged = true;
+        }
+        if (record.title.empty())
+        {
+            record.title = record.id;
         }
         records_.push_back(std::move(record));
     }
-    if (recordsChanged)
+    if (!migrate && !preserveDamagedIndex_)
+    {
+        savedDirectories_ = std::move(indexedPaths);
+    }
+    if (migrate)
     {
         SaveRecords(true);
     }
 }
 
 std::optional<DomDownToolPreview::ExportTaskRecord>
-DomDownToolPreview::ExportTaskManager::ReadTaskSnapshot(const std::filesystem::path& taskDirectory)
+DomDownToolPreview::ExportTaskManager::ReadTaskSnapshot(
+    const std::filesystem::path& taskDirectory, bool& needsSnapshot)
 {
     std::ifstream input(taskDirectory / kTaskSnapshotName, std::ios::binary);
     if (!input)
@@ -3616,6 +3762,22 @@ DomDownToolPreview::ExportTaskManager::ReadTaskSnapshot(const std::filesystem::p
         if (!IsFinishedState(record.state))
         {
             MarkInterrupted(record);
+            needsSnapshot = true;
+        }
+        if (taskDirectory.parent_path().filename() == std::filesystem::u8path("导出任务"))
+        {
+            std::string pathError;
+            const auto paths = ValidatedTaskOutputPaths(record, pathError);
+            const auto actual = std::filesystem::absolute(taskDirectory).lexically_normal();
+            if (!paths || std::ranges::find(*paths, actual) == paths->end())
+            {
+                record.outputPath = PathToUtf8(actual);
+                if (record.configuration)
+                {
+                    record.configuration->outputRoot = actual.parent_path().parent_path();
+                }
+                needsSnapshot = true;
+            }
         }
         return record;
     }
@@ -3625,10 +3787,67 @@ DomDownToolPreview::ExportTaskManager::ReadTaskSnapshot(const std::filesystem::p
     }
 }
 
+std::optional<std::filesystem::path>
+DomDownToolPreview::ExportTaskManager::WriteTaskSnapshot(const ExportTaskRecord& record) const
+{
+    const Json task = TaskRecordToJson(record);
+    std::string pathError;
+    std::error_code error;
+    if (const auto paths = ValidatedTaskOutputPaths(record, pathError))
+    {
+        std::optional<std::filesystem::path> first;
+        for (const auto& path : *paths)
+        {
+            if (std::filesystem::is_directory(path, error))
+            {
+                if (!WriteRecordJson(path / kTaskSnapshotName, task))
+                {
+                    return std::nullopt;
+                }
+                if (!first)
+                {
+                    first = path;
+                }
+            }
+        }
+        if (first)
+        {
+            return first;
+        }
+    }
+
+    // 无法创建输出目录的失败任务和输出离线的旧任务仍需要独立保存名称与配置。
+    if (record.id.empty() || record.id.find_first_of("/\\:<>\"|?*") != std::string::npos ||
+        record.id.ends_with('.') || record.id.ends_with(' '))
+    {
+        return std::nullopt;
+    }
+    const auto fallback = FallbackRecordRoot() / std::filesystem::u8path(record.id);
+    std::filesystem::create_directories(fallback, error);
+    if (error || !WriteRecordJson(fallback / kTaskSnapshotName, task))
+    {
+        return std::nullopt;
+    }
+    return fallback;
+}
+
+std::filesystem::path DomDownToolPreview::ExportTaskManager::FallbackRecordRoot() const
+{
+    return std::filesystem::absolute(recordsPath_.parent_path() / std::filesystem::u8path("任务记录"))
+        .lexically_normal();
+}
+
 bool DomDownToolPreview::ExportTaskManager::SaveRecords(bool force, std::string_view changedTaskId)
 {
     const std::lock_guard fileLock(recordsFileMutex_);
-    std::vector<ExportTaskRecord> records;
+    return SaveLockedRecords(force, changedTaskId);
+}
+
+bool DomDownToolPreview::ExportTaskManager::SaveLockedRecords(
+    bool force, std::string_view changedTaskId)
+{
+    std::vector<ExportTaskRecord> changed;
+    std::vector<std::string> ids;
     {
         const std::lock_guard lock(mutex_);
         const auto now = std::chrono::steady_clock::now();
@@ -3638,29 +3857,75 @@ bool DomDownToolPreview::ExportTaskManager::SaveRecords(bool force, std::string_
             return true;
         }
         lastSaveTime_ = now;
-        records = records_;
-    }
-
-    Json tasks = Json::array();
-    for (const ExportTaskRecord& record : records)
-    {
-        Json task = TaskRecordToJson(record);
-        if (record.id == changedTaskId)
+        for (const auto& record : records_)
         {
-            std::string pathError;
-            if (const auto paths = ValidatedTaskOutputPaths(record, pathError))
+            ids.push_back(record.id);
+            if (record.id == changedTaskId || !recordDirectories_.contains(record.id))
             {
-                for (const auto& path : *paths)
-                {
-                    WriteRecordJson(path / kTaskSnapshotName, task);
-                }
+                changed.push_back(record);
             }
         }
-        tasks.push_back(std::move(task));
     }
-    const Json root = {{"version", 1}, {"tasks", std::move(tasks)}};
 
+    for (const auto& record : changed)
+    {
+        const auto directory = WriteTaskSnapshot(record);
+        if (!directory)
+        {
+            return false;
+        }
+        recordDirectories_[record.id] = *directory;
+    }
+
+    std::vector<std::filesystem::path> directories;
+    for (const auto& id : ids)
+    {
+        directories.push_back(recordDirectories_.at(id));
+    }
+    std::erase_if(unavailableDirectories_, [&](const auto& path)
+                  { return recordDirectories_.contains(PathToUtf8(path.filename())); });
+    directories.insert(directories.end(), unavailableDirectories_.begin(),
+                       unavailableDirectories_.end());
+    if (!changedTaskId.empty() && savedDirectories_ == directories)
+    {
+        return true;
+    }
+    if (!WritePathIndex(directories))
+    {
+        return false;
+    }
+    savedDirectories_ = std::move(directories);
+    const std::set<std::string> listedIds(ids.begin(), ids.end());
+    std::erase_if(recordDirectories_, [&](const auto& entry)
+                  { return !listedIds.contains(entry.first); });
+    return true;
+}
+
+bool DomDownToolPreview::ExportTaskManager::WritePathIndex(
+    const std::vector<std::filesystem::path>& directories)
+{
+    Json tasks = Json::array();
+    for (const auto& directory : directories)
+    {
+        tasks.push_back(PathToUtf8(directory));
+    }
+    const Json index = {{"version", 2}, {"tasks", std::move(tasks)}};
     std::error_code directoryError;
+    if (savedDirectories_)
+    {
+        // 用户也可能在程序运行期间丢失索引。显式扫描须核实磁盘文件，允许原地重建。
+        std::ifstream input(recordsPath_, std::ios::binary);
+        if (input)
+        {
+            const Json existing = Json::parse(input, nullptr, false);
+            if (existing == index && savedDirectories_ == directories)
+            {
+                return true;
+            }
+            preserveDamagedIndex_ = !existing.is_object() || !existing.contains("tasks") ||
+                !existing.at("tasks").is_array();
+        }
+    }
     if (!recordsPath_.parent_path().empty())
     {
         std::filesystem::create_directories(recordsPath_.parent_path(), directoryError);
@@ -3680,7 +3945,25 @@ bool DomDownToolPreview::ExportTaskManager::SaveRecords(bool force, std::string_
         }
         preserveDamagedIndex_ = false;
     }
-    return WriteRecordJson(recordsPath_, root);
+    if (!WriteRecordJson(recordsPath_, index))
+    {
+        return false;
+    }
+    if (savedDirectories_)
+    {
+        const auto fallbackRoot = FallbackRecordRoot();
+        for (const auto& previous : *savedDirectories_)
+        {
+            const auto current = recordDirectories_.find(PathToUtf8(previous.filename()));
+            if (previous.parent_path() == fallbackRoot &&
+                current != recordDirectories_.end() && current->second != previous)
+            {
+                // 输出盘恢复可用，正式记录和索引均已落盘后再清理原缓存副本。
+                std::filesystem::remove(previous / kTaskSnapshotName, directoryError);
+            }
+        }
+    }
+    return true;
 }
 
 void DomDownToolPreview::ExportTaskManager::NotifyChanged() const

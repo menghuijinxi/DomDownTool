@@ -24,6 +24,7 @@
 #include "TencentVectorDecoder.h"
 #include "TencentVectorDownloader.h"
 #include "BaiduVectorTestSupport.h"
+#include "ExportTaskStorageTestSupport.h"
 #include "DownToolBase.h"
 #include "CopernicusDem.h"
 #include "preview/ExportTaskManager.h"
@@ -490,7 +491,7 @@ bool verifyCesiumConfiguration(const std::filesystem::path& testRoot)
     {
         return false;
     }
-    Json legacy = loadJsonFile(recordsPath);
+    Json legacy = {{"version", 1}, {"tasks", export_task_test::ReadIndexedTasks(recordsPath)}};
     for (auto& component : legacy["tasks"][0]["configuration"]["groups"][0]["components"])
     {
         component.erase("cesiumTextureMipmaps");
@@ -712,7 +713,8 @@ bool verifyPerTileFbxConfiguration(const std::filesystem::path& testRoot)
         {
             return false;
         }
-        auto legacy = loadJsonFile(root / "records.json");
+        Json legacy = {{"version", 1},
+                       {"tasks", export_task_test::ReadIndexedTasks(root / "records.json")}};
         for (auto& task : legacy["tasks"])
         {
             auto& configuration = task["configuration"];
@@ -1906,6 +1908,104 @@ bool verifyTaskRecovery(const std::filesystem::path& testRoot)
                    "重建索引后重启未保留全部任务或未备份损坏原件");
 }
 
+bool verifyPathOnlyIndex(const std::filesystem::path& testRoot)
+{
+    using namespace DomDownToolPreview;
+    using postprocess_test::Require;
+    const auto root = testRoot / "path-index";
+    const auto index = root / std::filesystem::u8path("导出任务.json");
+    const auto output = root / std::filesystem::u8path("输出/导出任务");
+    const auto first = output / "one";
+    const auto second = output / "two";
+    const auto name = std::filesystem::u8path("任务记录.json");
+    std::filesystem::create_directories(first);
+    std::filesystem::create_directories(second / name);
+    auto legacyTask = [](const std::filesystem::path& path, std::string title) {
+        return Json{{"id", path.filename().string()}, {"title", std::move(title)},
+                    {"outputPath", postprocess_test::PathToUtf8String(path)},
+                    {"state", "succeeded"}, {"configuration", {
+                        {"centerWgs84", {{"lon", 116.4}, {"lat", 39.9}}}, {"zoom", 17}}}};
+    };
+    const Json tasks = Json::array({legacyTask(first, "只在旧列表里的名称"),
+                                    legacyTask(second, "外置盘任务")});
+    std::ofstream(index) << Json({{"version", 1}, {"tasks", tasks}}).dump();
+    std::string message;
+    {
+        ExportTaskManager migration({}, index);
+        if (!Require(loadJsonFile(index).at("tasks") == tasks,
+                     "某个任务记录写入失败时覆盖了旧列表"))
+        {
+            return false;
+        }
+    }
+    std::filesystem::remove(second / name);
+    {
+        ExportTaskManager manager({}, index);
+        const auto stored = export_task_test::ReadIndexedTasks(index);
+        if (!Require(stored.size() == 2 && stored[0].at("title") == tasks[0].at("title") &&
+                         stored[0].at("configuration").at("zoom") == 17 &&
+                         loadJsonFile(index).at("tasks")[0].is_string(),
+                     "旧任务名称或配置未迁移至本地记录"))
+        {
+            return false;
+        }
+        const auto stamp = std::filesystem::last_write_time(index) - std::chrono::hours(1);
+        std::filesystem::last_write_time(index, stamp);
+        if (!Require(manager.Rename("one", "目录内的新名称", message) &&
+                         loadJsonFile(first / name).at("title") == "目录内的新名称" &&
+                         std::filesystem::last_write_time(index) == stamp,
+                     "重命名未写进本任务，或多余地重写了索引"))
+        {
+            return false;
+        }
+        const auto locked = CreateFileW((first / name).c_str(), GENERIC_READ, FILE_SHARE_READ,
+                                        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (!Require(locked != INVALID_HANDLE_VALUE, "无法锁定任务记录以测试保存失败"))
+        {
+            return false;
+        }
+        const bool rejected = !manager.Rename("one", "无法保存的名称", message);
+        CloseHandle(locked);
+        if (!Require(rejected && manager.GetRecords().front().title == "目录内的新名称",
+                     "任务记录被占用时仍宣称改名成功"))
+        {
+            return false;
+        }
+        std::ofstream(index) << "{truncated";
+        if (!Require(manager.ScanExistingTasks(output, message) &&
+                         export_task_test::ReadIndexedTasks(index).size() == 2,
+                     "打开程序期间损坏的路径索引未重建"))
+        {
+            return false;
+        }
+    }
+    const auto disconnected = root / "disconnected";
+    std::filesystem::rename(second, disconnected);
+    {
+        ExportTaskManager manager({}, index);
+        if (!Require(manager.GetRecords().size() == 1 && manager.RemoveFinished("one") &&
+                         loadJsonFile(index).at("tasks").size() == 1,
+                     "更新任务列表时丢失了暂时离线的任务路径"))
+        {
+            return false;
+        }
+    }
+    std::filesystem::rename(disconnected, second);
+    ExportTaskManager reconnected({}, index);
+    if (!Require(reconnected.GetRecords().size() == 1 &&
+                     reconnected.GetRecords().front().title == "外置盘任务" &&
+                     reconnected.ScanExistingTasks(output, message),
+                 "输出盘恢复后没有加载原任务"))
+    {
+        return false;
+    }
+    const auto recovered = reconnected.GetRecords();
+    const auto* renamed = findRecord(recovered, "one");
+    return Require(renamed && renamed->title == "目录内的新名称" &&
+                       renamed->configuration && renamed->configuration->zoom == 17,
+                   "移除列表记录后扫描没有从任务目录恢复最新名称和参数");
+}
+
 bool runTest()
 {
     const std::filesystem::path testRoot =
@@ -1918,7 +2018,7 @@ bool runTest()
     {
         return false;
     }
-    if (!verifyTaskRecovery(testRoot) ||
+    if (!verifyPathOnlyIndex(testRoot) || !verifyTaskRecovery(testRoot) ||
         !verifyCesiumConfiguration(testRoot) || !verifyRestartAndRename(testRoot) ||
         !verifyPerTileFbxConfiguration(testRoot) || !verifyDownloadRetryFailure(testRoot))
     {
@@ -2503,19 +2603,10 @@ bool runTest()
             return false;
         }
 
-        const Json persistedRoot = loadJsonFile(recordsPath);
+        const Json persistedTasks = export_task_test::ReadIndexedTasks(recordsPath);
         if (!postprocess_test::Require(
-                !persistedRoot.is_discarded() && persistedRoot.is_object(),
-                "无法读取立即写回的导出任务记录"))
-        {
-            return false;
-        }
-        const auto persistedTasks = persistedRoot.find("tasks");
-        if (!postprocess_test::Require(
-                persistedTasks != persistedRoot.end() && persistedTasks->is_array() &&
-                    persistedTasks->size() == 3 &&
-                    (*persistedTasks)[0].value("state", "") == "failed" &&
-                    (*persistedTasks)[1].value("state", "") == "failed",
+                persistedTasks.size() == 3 && persistedTasks[0].value("state", "") == "failed" &&
+                    persistedTasks[1].value("state", "") == "failed",
                 "中断状态没有立即持久化"))
         {
             return false;
@@ -2863,20 +2954,12 @@ bool runTest()
         const bool persistedHasConfiguration = waitForCondition(
             [&]
             {
-                const Json persisted = loadJsonFile(testRoot / "progress-burst-records.json");
-                if (!persisted.is_object())
-                {
-                    return false;
-                }
-                const auto persistedTasks = persisted.find("tasks");
-                if (persistedTasks == persisted.end() || !persistedTasks->is_array())
-                {
-                    return false;
-                }
+                const auto persistedTasks =
+                    export_task_test::ReadIndexedTasks(testRoot / "progress-burst-records.json");
                 const auto persistedTask = std::find_if(
-                    persistedTasks->begin(), persistedTasks->end(),
+                    persistedTasks.begin(), persistedTasks.end(),
                     [&taskId](const Json& item) { return item.value("id", "") == taskId; });
-                return persistedTask != persistedTasks->end() &&
+                return persistedTask != persistedTasks.end() &&
                     persistedTask->contains("configuration") &&
                     persistedTask->value("state", "") == "succeeded";
             });
@@ -2987,41 +3070,37 @@ bool runTest()
         const std::vector<DomDownToolPreview::ExportTaskRecord> records =
             manager.GetRecords();
         const DomDownToolPreview::ExportTaskRecord* record = findRecord(records, taskId);
-        const Json persisted = loadJsonFile(multidateRecordsPath);
+        const Json persisted = export_task_test::ReadIndexedTasks(multidateRecordsPath);
         bool persistedHasMultidate = false;
         bool persistedDroppedCookie = false;
-        if (persisted.is_object())
+        if (persisted.is_array() && !persisted.empty())
         {
-            const auto tasks = persisted.find("tasks");
-            if (tasks != persisted.end() && tasks->is_array() && !tasks->empty())
+            const Json& savedTask = persisted.front();
+            const auto savedConfiguration = savedTask.find("configuration");
+            const Json* savedSources = nullptr;
+            if (savedConfiguration != savedTask.end() && savedConfiguration->is_object())
             {
-                const Json& savedTask = tasks->front();
-                const auto savedConfiguration = savedTask.find("configuration");
-                const Json* savedSources = nullptr;
-                if (savedConfiguration != savedTask.end() && savedConfiguration->is_object())
+                const auto sources = savedConfiguration->find("satelliteSources");
+                if (sources != savedConfiguration->end())
                 {
-                    const auto sources = savedConfiguration->find("satelliteSources");
-                    if (sources != savedConfiguration->end())
-                    {
-                        savedSources = &*sources;
-                    }
+                    savedSources = &*sources;
                 }
-                if (savedSources && savedSources->is_array() && savedSources->size() == 2)
-                {
-                    const Json& savedSource = (*savedSources)[0];
-                    const Json& secondSavedSource = (*savedSources)[1];
-                    persistedHasMultidate =
-                        savedSource.value("multidateYear", "") == "2024" &&
-                        savedSource.value("multidateKey", "") == "key-2024" &&
-                        savedSource.value("multidateGbCode", "") == "156110000" &&
-                        savedSource.value("multidateRegionName", "") == "北京" &&
-                        secondSavedSource.value("multidateYear", "") == "2023" &&
-                        secondSavedSource.value("multidateKey", "") == "key-2023" &&
-                        secondSavedSource.value("multidateGbCode", "") == "156110000" &&
-                        secondSavedSource.value("multidateRegionName", "") == "北京";
-                    persistedDroppedCookie = !savedSource.contains("multidateCookie") &&
-                        !secondSavedSource.contains("multidateCookie");
-                }
+            }
+            if (savedSources && savedSources->is_array() && savedSources->size() == 2)
+            {
+                const Json& savedSource = (*savedSources)[0];
+                const Json& secondSavedSource = (*savedSources)[1];
+                persistedHasMultidate =
+                    savedSource.value("multidateYear", "") == "2024" &&
+                    savedSource.value("multidateKey", "") == "key-2024" &&
+                    savedSource.value("multidateGbCode", "") == "156110000" &&
+                    savedSource.value("multidateRegionName", "") == "北京" &&
+                    secondSavedSource.value("multidateYear", "") == "2023" &&
+                    secondSavedSource.value("multidateKey", "") == "key-2023" &&
+                    secondSavedSource.value("multidateGbCode", "") == "156110000" &&
+                    secondSavedSource.value("multidateRegionName", "") == "北京";
+                persistedDroppedCookie = !savedSource.contains("multidateCookie") &&
+                    !secondSavedSource.contains("multidateCookie");
             }
         }
         const std::filesystem::path conversionRecord =
