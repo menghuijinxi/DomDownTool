@@ -1676,6 +1676,78 @@ bool IsFinishedState(ExportTaskState state)
         state == ExportTaskState::Canceled;
 }
 
+const auto kTaskSnapshotName = std::filesystem::u8path("任务记录.json");
+
+Json TaskRecordToJson(const ExportTaskRecord& record)
+{
+    Json task = {
+        {"id", record.id}, {"title", record.title}, {"detail", record.detail},
+        {"outputPath", record.outputPath}, {"createdAt", record.createdAt},
+        {"finishedAt", record.finishedAt}, {"state", TaskStateValue(record.state)},
+        {"stage", record.stage}, {"progress", record.progress}, {"completed", record.completed},
+        {"total", record.total}, {"error", record.error}};
+    if (record.configuration)
+    {
+        task["configuration"] = ExportConfigurationToJson(*record.configuration);
+    }
+    return task;
+}
+
+ExportTaskRecord ReadTaskRecord(const Json& item)
+{
+    ExportTaskRecord record;
+    record.id = GetJsonString(item, "id");
+    record.title = GetJsonString(item, "title");
+    record.detail = GetJsonString(item, "detail");
+    record.outputPath = GetJsonString(item, "outputPath");
+    record.createdAt = GetJsonString(item, "createdAt");
+    record.finishedAt = GetJsonString(item, "finishedAt");
+    record.state = ParseTaskState(GetJsonString(item, "state"));
+    record.stage = GetJsonString(item, "stage");
+    record.progress = GetJsonDouble(item, "progress");
+    record.completed = static_cast<uint64_t>(std::max(0., GetJsonDouble(item, "completed")));
+    record.total = static_cast<uint64_t>(std::max(0., GetJsonDouble(item, "total")));
+    record.error = GetJsonString(item, "error");
+    if (const auto configuration = item.find("configuration"); configuration != item.end())
+    {
+        record.configuration = ExportConfigurationFromJson(*configuration);
+    }
+    return record;
+}
+
+void MarkInterrupted(ExportTaskRecord& record)
+{
+    record.state = ExportTaskState::Failed;
+    record.stage = "已中断";
+    record.finishedAt = CurrentTimeText();
+    record.error = "DomDownToolPreview 上次退出时任务尚未完成。";
+}
+
+// 关闭临时文件后在同一目录内替换，写入或替换失败时保留上一版。
+bool WriteRecordJson(const std::filesystem::path& path, const Json& json)
+{
+    std::filesystem::path temporaryPath = path;
+    temporaryPath += "." + MakeTaskId() + ".tmp";
+    std::ofstream output(temporaryPath, std::ios::binary | std::ios::trunc);
+    if (!output)
+    {
+        return false;
+    }
+    output << json.dump(2, ' ', false, Json::error_handler_t::replace) << '\n';
+    output.close();
+    std::error_code error;
+    if (output)
+    {
+        std::filesystem::rename(temporaryPath, path, error);
+        if (!error)
+        {
+            return true;
+        }
+    }
+    std::filesystem::remove(temporaryPath, error);
+    return false;
+}
+
 std::optional<std::vector<std::filesystem::path>> ValidatedTaskOutputPaths(
     const ExportTaskRecord& record, std::string& error)
 {
@@ -1840,7 +1912,6 @@ DomDownToolPreview::ExportTaskManager::~ExportTaskManager()
     {
         worker_.join();
     }
-    SaveRecords(true);
 }
 
 std::string DomDownToolPreview::ExportTaskManager::Enqueue(const ExportConfiguration& configuration)
@@ -1886,7 +1957,7 @@ std::string DomDownToolPreview::ExportTaskManager::Enqueue(const ExportConfigura
             queue_.push_back(QueuedExport{taskId, configuration});
         }
     }
-    SaveRecords(true);
+    SaveRecords(true, taskId);
     condition_.notify_one();
     NotifyChanged();
     return taskId;
@@ -1944,7 +2015,7 @@ bool DomDownToolPreview::ExportTaskManager::Restart(std::string_view taskId,
         record->error.clear();
         queue_.push_back(QueuedExport{record->id, std::move(updated), true});
     }
-    SaveRecords(true);
+    SaveRecords(true, taskId);
     condition_.notify_one();
     NotifyChanged();
     return true;
@@ -1971,7 +2042,7 @@ bool DomDownToolPreview::ExportTaskManager::Rename(std::string_view taskId, std:
         }
         record->title = *taskTitle;
     }
-    SaveRecords(true);
+    SaveRecords(true, taskId);
     NotifyChanged();
     return true;
 }
@@ -2030,7 +2101,7 @@ bool DomDownToolPreview::ExportTaskManager::Cancel(std::string_view taskId)
             WriteTaskRecordFiles(
                 *queuedConfiguration, std::string(taskId), "已取消", "任务已取消", recordError);
         }
-        SaveRecords(true);
+        SaveRecords(true, taskId);
         NotifyChanged();
     }
     return changed;
@@ -3459,7 +3530,7 @@ void DomDownToolPreview::ExportTaskManager::FinishTask(
             record->progress = 1.;
         }
     }
-    SaveRecords(true);
+    SaveRecords(true, taskId);
     NotifyChanged();
 }
 
@@ -3481,56 +3552,39 @@ void DomDownToolPreview::ExportTaskManager::LoadRecords()
     std::ifstream input(recordsPath_, std::ios::binary);
     if (!input.is_open())
     {
+        std::error_code error;
+        preserveDamagedIndex_ = std::filesystem::exists(recordsPath_, error) || error;
         return;
     }
-    const std::string json((std::istreambuf_iterator<char>(input)),
-                           std::istreambuf_iterator<char>());
+    const Json root = Json::parse(input, nullptr, false);
     input.close();
-    const Json root = Json::parse(json, nullptr, false);
-    if (root.is_discarded() || !root.is_object())
-    {
-        return;
-    }
-
     const auto tasks = root.find("tasks");
     if (tasks == root.end() || !tasks->is_array())
     {
+        preserveDamagedIndex_ = true;
         return;
     }
     bool recordsChanged = false;
     for (const Json& item : *tasks)
     {
         ExportTaskRecord record;
-        record.id = GetJsonString(item, "id");
-        record.title = GetJsonString(item, "title");
-        record.detail = GetJsonString(item, "detail");
-        record.outputPath = GetJsonString(item, "outputPath");
-        record.createdAt = GetJsonString(item, "createdAt");
-        record.finishedAt = GetJsonString(item, "finishedAt");
-        record.state = ParseTaskState(GetJsonString(item, "state"));
-        record.stage = GetJsonString(item, "stage");
-        record.progress = GetJsonDouble(item, "progress");
-        record.completed = static_cast<uint64_t>(
-            std::max(0., GetJsonDouble(item, "completed")));
-        record.total = static_cast<uint64_t>(
-            std::max(0., GetJsonDouble(item, "total")));
-        record.error = GetJsonString(item, "error");
-        const auto configuration = item.find("configuration");
-        if (configuration != item.end())
+        try
         {
-            record.configuration = ExportConfigurationFromJson(*configuration);
+            record = ReadTaskRecord(item);
+        }
+        catch (const Json::exception&)
+        {
+            preserveDamagedIndex_ = true;
+            continue;
         }
         if (record.id.empty())
         {
+            preserveDamagedIndex_ = true;
             continue;
         }
-        if (record.state == ExportTaskState::Queued ||
-            record.state == ExportTaskState::Running)
+        if (!IsFinishedState(record.state))
         {
-            record.state = ExportTaskState::Failed;
-            record.stage = "已中断";
-            record.finishedAt = CurrentTimeText();
-            record.error = "DomDownToolPreview 上次退出时任务尚未完成。";
+            MarkInterrupted(record);
             recordsChanged = true;
         }
         records_.push_back(std::move(record));
@@ -3541,7 +3595,37 @@ void DomDownToolPreview::ExportTaskManager::LoadRecords()
     }
 }
 
-void DomDownToolPreview::ExportTaskManager::SaveRecords(bool force)
+std::optional<DomDownToolPreview::ExportTaskRecord>
+DomDownToolPreview::ExportTaskManager::ReadTaskSnapshot(const std::filesystem::path& taskDirectory)
+{
+    std::ifstream input(taskDirectory / kTaskSnapshotName, std::ios::binary);
+    if (!input)
+    {
+        return std::nullopt;
+    }
+    const Json item = Json::parse(input, nullptr, false);
+    const std::string state = GetJsonString(item, "state");
+    if (GetJsonString(item, "id") != PathToUtf8(taskDirectory.filename()) ||
+        GetJsonString(item, "title").empty() || state != TaskStateValue(ParseTaskState(state)))
+    {
+        return std::nullopt;
+    }
+    try
+    {
+        ExportTaskRecord record = ReadTaskRecord(item);
+        if (!IsFinishedState(record.state))
+        {
+            MarkInterrupted(record);
+        }
+        return record;
+    }
+    catch (const Json::exception&)
+    {
+        return std::nullopt;
+    }
+}
+
+bool DomDownToolPreview::ExportTaskManager::SaveRecords(bool force, std::string_view changedTaskId)
 {
     const std::lock_guard fileLock(recordsFileMutex_);
     std::vector<ExportTaskRecord> records;
@@ -3551,7 +3635,7 @@ void DomDownToolPreview::ExportTaskManager::SaveRecords(bool force)
         if (!force && lastSaveTime_ != std::chrono::steady_clock::time_point{} &&
             now - lastSaveTime_ < std::chrono::milliseconds(500))
         {
-            return;
+            return true;
         }
         lastSaveTime_ = now;
         records = records_;
@@ -3560,22 +3644,17 @@ void DomDownToolPreview::ExportTaskManager::SaveRecords(bool force)
     Json tasks = Json::array();
     for (const ExportTaskRecord& record : records)
     {
-        Json task = {
-            {"id", record.id},
-            {"title", record.title},
-            {"detail", record.detail},
-            {"outputPath", record.outputPath},
-            {"createdAt", record.createdAt},
-            {"finishedAt", record.finishedAt},
-            {"state", TaskStateValue(record.state)},
-            {"stage", record.stage},
-            {"progress", record.progress},
-            {"completed", static_cast<double>(record.completed)},
-            {"total", static_cast<double>(record.total)},
-            {"error", record.error}};
-        if (record.configuration.has_value())
+        Json task = TaskRecordToJson(record);
+        if (record.id == changedTaskId)
         {
-            task["configuration"] = ExportConfigurationToJson(*record.configuration);
+            std::string pathError;
+            if (const auto paths = ValidatedTaskOutputPaths(record, pathError))
+            {
+                for (const auto& path : *paths)
+                {
+                    WriteRecordJson(path / kTaskSnapshotName, task);
+                }
+            }
         }
         tasks.push_back(std::move(task));
     }
@@ -3588,13 +3667,20 @@ void DomDownToolPreview::ExportTaskManager::SaveRecords(bool force)
     }
     if (directoryError)
     {
-        return;
+        return false;
     }
-    std::ofstream output(recordsPath_, std::ios::binary | std::ios::trunc);
-    if (output.is_open())
+    if (preserveDamagedIndex_)
     {
-        output << root.dump(2) << '\n';
+        std::filesystem::path backupPath = recordsPath_;
+        backupPath += ".corrupt-" + MakeTaskId();
+        if (!std::filesystem::copy_file(recordsPath_, backupPath, directoryError) &&
+            directoryError != std::errc::no_such_file_or_directory)
+        {
+            return false;
+        }
+        preserveDamagedIndex_ = false;
     }
+    return WriteRecordJson(recordsPath_, root);
 }
 
 void DomDownToolPreview::ExportTaskManager::NotifyChanged() const

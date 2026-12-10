@@ -1798,6 +1798,114 @@ bool verifyDownloadRetryFailure(const std::filesystem::path& testRoot)
         "最终下载失败原因没有写入转换记录");
 }
 
+bool verifyTaskRecovery(const std::filesystem::path& testRoot)
+{
+    using namespace DomDownToolPreview;
+    using postprocess_test::Require;
+    const auto root = testRoot / "recovery";
+    const auto index = root / std::filesystem::u8path("导出任务.json");
+    const auto original = root / "original";
+    const auto moved = root / std::filesystem::u8path("迁移后");
+    const auto folder = moved / std::filesystem::u8path("导出任务");
+    std::string taskId;
+    std::string message;
+    {
+        ExportTaskManager manager({}, index);
+        ExportConfiguration configuration;
+        configuration.outputRoot = original;
+        configuration.radiusMeters = 1234.;
+        taskId = manager.Enqueue(configuration);
+        if (!Require(waitForFinished(manager, taskId) && manager.Rename(taskId, "自定义名称", message),
+                     "未能准备有独立记录的任务"))
+        {
+            return false;
+        }
+    }
+    std::filesystem::rename(original, moved);
+    const auto legacy = [&](const std::string& id, const std::string& storedId,
+                            const std::string& state) {
+        const auto directory = folder / id;
+        std::filesystem::create_directories(directory);
+        std::ofstream(directory / std::filesystem::u8path("转换记录-" + id + ".txt"),
+                      std::ios::binary)
+            << "DomDownTool 导出转换记录\r\n任务 ID: " << storedId << "\r\n状态: " << state
+            << "\r\n记录更新时间: 2026-09-23 16:42:10\r\n层级: 15\r\n导出类型: 底板 FBX\r\n"
+               "结果: 测试结果\r\n";
+    };
+    legacy("1790152928883-0", "1790152928883-0", "已完成");
+    legacy("canceled", "canceled", "已取消");
+    legacy("running", "running", "导出中");
+    legacy("failed", "failed", "失败");
+    legacy("queued", "queued", "排队中");
+    legacy("wrong-id", "other-task", "已完成");
+    legacy("task.rebuild-123", "task.rebuild-123", "已完成");
+    std::ofstream(folder / "1790152928883-0" / std::filesystem::u8path("任务记录.json")) << "{";
+    const std::string damaged = "{\"tasks\":[";
+    std::ofstream(index, std::ios::binary) << damaged;
+    {
+        ExportTaskManager manager({}, index);
+        if (!Require(manager.GetRecords().empty() &&
+                         !manager.ScanExistingTasks(root / "missing", message),
+                     "损坏索引或不存在的扫描目录处理错误"))
+        {
+            return false;
+        }
+    }
+    if (!Require(readTextFile(index) == damaged, "退出程序覆盖了损坏索引"))
+    {
+        return false;
+    }
+    {
+        ExportTaskManager manager({}, index);
+        if (!Require(manager.ScanExistingTasks(moved, message) &&
+                         message.find("找回 6 个任务") != std::string::npos &&
+                         message.find("跳过 2 个目录") != std::string::npos,
+                     "扫描输出根目录未正确找回任务：" + message))
+        {
+            return false;
+        }
+        const auto records = manager.GetRecords();
+        const auto* snapshot = findRecord(records, taskId);
+        const auto* completed = findRecord(records, "1790152928883-0");
+        const auto* failed = findRecord(records, "failed");
+        const auto* canceled = findRecord(records, "canceled");
+        const auto* running = findRecord(records, "running");
+        const auto* queued = findRecord(records, "queued");
+        if (!Require(snapshot && snapshot->title == "自定义名称" && snapshot->configuration &&
+                         snapshot->configuration->radiusMeters == 1234. &&
+                         snapshot->configuration->outputRoot == moved &&
+                         std::filesystem::u8path(snapshot->outputPath) == folder / taskId,
+                     "未从迁移后的任务目录还原名称、导出参数或实际路径") ||
+            !Require(completed && completed->progress == 1. &&
+                         completed->state == ExportTaskState::Succeeded &&
+                         completed->detail == "底板 FBX" && !completed->createdAt.empty() &&
+                         completed->finishedAt == "2026-09-23 16:42:10" &&
+                         canceled && canceled->state == ExportTaskState::Canceled &&
+                         failed && failed->error == "测试结果" &&
+                         running && running->state == ExportTaskState::Failed &&
+                         running->stage == "已中断" && queued && queued->stage == "已中断",
+                     "旧转换记录的状态、时间或导出类型不正确") ||
+            !Require(manager.ScanExistingTasks(folder, message) &&
+                         message.find("找回 0 个任务，6 个已在列表中") != std::string::npos &&
+                         manager.GetRecords().size() == 6,
+                     "重复扫描改变了已找回的记录"))
+        {
+            return false;
+        }
+    }
+    bool hasOriginal = false;
+    for (const auto& entry : std::filesystem::directory_iterator(root))
+    {
+        if (entry.path().filename().wstring().starts_with(L"导出任务.json.corrupt-"))
+        {
+            hasOriginal = readTextFile(entry.path()) == damaged;
+        }
+    }
+    ExportTaskManager restarted({}, index);
+    return Require(hasOriginal && restarted.GetRecords().size() == 6,
+                   "重建索引后重启未保留全部任务或未备份损坏原件");
+}
+
 bool runTest()
 {
     const std::filesystem::path testRoot =
@@ -1810,7 +1918,8 @@ bool runTest()
     {
         return false;
     }
-    if (!verifyCesiumConfiguration(testRoot) || !verifyRestartAndRename(testRoot) ||
+    if (!verifyTaskRecovery(testRoot) ||
+        !verifyCesiumConfiguration(testRoot) || !verifyRestartAndRename(testRoot) ||
         !verifyPerTileFbxConfiguration(testRoot) || !verifyDownloadRetryFailure(testRoot))
     {
         return false;

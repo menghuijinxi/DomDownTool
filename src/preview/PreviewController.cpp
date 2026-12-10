@@ -395,7 +395,9 @@ class ScopedComInitialization
     HRESULT result_ = E_FAIL;
 };
 
-std::optional<std::filesystem::path> selectOutputDirectory(HWND owner)
+std::optional<std::filesystem::path> selectOutputDirectory(
+    HWND owner, const wchar_t* title = L"选择输出目录",
+    const std::filesystem::path& initialDirectory = {})
 {
     const ScopedComInitialization comInitialization;
     if (!comInitialization.available())
@@ -411,6 +413,18 @@ std::optional<std::filesystem::path> selectOutputDirectory(HWND owner)
         return std::nullopt;
     }
 
+    dialog->SetTitle(title);
+    if (!initialDirectory.empty())
+    {
+        std::error_code error;
+        const auto path = std::filesystem::absolute(initialDirectory, error);
+        Microsoft::WRL::ComPtr<IShellItem> folder;
+        if (!error && SUCCEEDED(SHCreateItemFromParsingName(
+                path.c_str(), nullptr, IID_PPV_ARGS(folder.GetAddressOf()))))
+        {
+            dialog->SetFolder(folder.Get());
+        }
+    }
     FILEOPENDIALOGOPTIONS options = 0;
     if (FAILED(dialog->GetOptions(&options)) ||
         FAILED(dialog->SetOptions(
@@ -2625,6 +2639,21 @@ void DomDownToolPreview::PreviewController::attachRuntime(skui::Runtime& runtime
                 {
                     exportOutputValue_ = pathToUtf8(*selectedPath);
                     runtime.setValueById("export-output", exportOutputValue_);
+                    requestRedraw();
+                }
+                return;
+            }
+            if (event.id == "tasks-scan-existing")
+            {
+                const auto directory = selectOutputDirectory(
+                    window_.load(std::memory_order_relaxed),
+                    L"选择原导出根目录或“导出任务”目录", "cache");
+                if (directory)
+                {
+                    std::string message;
+                    exportTaskManager_.ScanExistingTasks(*directory, message);
+                    UpdateTaskUi(runtime);
+                    runtime.setTextById("task-scan-result", message);
                     requestRedraw();
                 }
                 return;

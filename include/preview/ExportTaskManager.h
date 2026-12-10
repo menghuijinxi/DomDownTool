@@ -415,6 +415,9 @@ class ExportTaskManager
 
     void ClearFinished();
 
+    // 从输出根目录或其“导出任务”子目录找回历史记录，返回供任务页显示的扫描结果。
+    bool ScanExistingTasks(const std::filesystem::path& directory, std::string& message);
+
     [[nodiscard]] std::vector<ExportTaskRecord> GetRecords() const;
 
   private:
@@ -516,7 +519,10 @@ class ExportTaskManager
 
     void LoadRecords();
 
-    void SaveRecords(bool force);
+    static std::optional<ExportTaskRecord> ReadTaskSnapshot(
+        const std::filesystem::path& taskDirectory);
+
+    bool SaveRecords(bool force, std::string_view changedTaskId = {});
 
     void NotifyChanged() const;
 
@@ -527,6 +533,7 @@ class ExportTaskManager
     std::filesystem::path recordsPath_;
     mutable std::mutex mutex_;
     std::mutex recordsFileMutex_;
+    bool preserveDamagedIndex_ = false;
     std::condition_variable condition_;
     std::vector<ExportTaskRecord> records_;
     std::deque<QueuedExport> queue_;

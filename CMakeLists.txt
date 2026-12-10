@@ -241,6 +241,7 @@ if(DOMDOWNTOOL_BUILD_PREVIEW)
     ${CMAKE_CURRENT_SOURCE_DIR}/src/preview/ExportGroupedExport.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/preview/ExportImageComposer.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/preview/ExportTaskManager.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/preview/ExportTaskRecovery.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/preview/FbxPreviewRenderer.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/preview/GuiStandardStreams.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/preview/GisOverlayRenderer.cpp
@@ -613,7 +614,8 @@ if(DOMDOWNTOOL_BUILD_PREVIEW)
     ${CMAKE_CURRENT_SOURCE_DIR}/tests/ExportTaskManagerTest.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/preview/ExportGroupedExport.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/preview/ExportImageComposer.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/preview/ExportTaskManager.cpp)
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/preview/ExportTaskManager.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/preview/ExportTaskRecovery.cpp)
   target_link_libraries(ExportTaskManagerTest PRIVATE DomDownToolCore)
   target_compile_definitions(ExportTaskManagerTest PRIVATE
     DOMDOWNTOOL_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
@@ -631,7 +633,8 @@ if(DOMDOWNTOOL_BUILD_PREVIEW)
     ${CMAKE_CURRENT_SOURCE_DIR}/tests/GeoTiffTaskTest.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/preview/ExportGroupedExport.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/preview/ExportImageComposer.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/preview/ExportTaskManager.cpp)
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/preview/ExportTaskManager.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/preview/ExportTaskRecovery.cpp)
   target_link_libraries(GeoTiffTaskTest PRIVATE DomDownToolCore)
   target_compile_definitions(GeoTiffTaskTest PRIVATE
     DOMDOWNTOOL_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"

@@ -2483,7 +2483,9 @@ bool TestTaskActions(HWND window, const std::filesystem::path& testRoot)
                 return false;
             }
         }
-        return verifyTooltip("tasks-clear-finished", "tasks-clear-finished-tip",
+        return verifyTooltip("tasks-scan-existing", "tasks-scan-existing-tip",
+                             "从导出目录找回任务记录", "tasks-scan-tooltip" + suffix + ".png") &&
+               verifyTooltip("tasks-clear-finished", "tasks-clear-finished-tip",
                              "移除已结束记录，保留文件", "tasks-clear-tooltip" + suffix + ".png") &&
                verifyTooltip("tasks-new-export", "tasks-new-export-tip", "新建导出任务",
                              "tasks-new-tooltip" + suffix + ".png") &&

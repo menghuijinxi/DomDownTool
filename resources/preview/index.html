@@ -1251,6 +1251,11 @@
             min-width: 128px;
         }
 
+        #task-page-header .page-header-summary {
+            flex: 0 1 auto;
+            width: auto;
+        }
+
         .page-content {
             flex: 1;
             min-height: 0;
@@ -3883,6 +3888,10 @@
             <h1>导出任务</h1>
             <span class="page-header-summary">所有导出记录与实时进度</span>
             <div class="page-header-spacer"></div>
+            <button id="tasks-scan-existing" class="secondary-command task-tooltip-trigger" type="button"
+                    data-action="scan-existing-export-tasks">扫描已有任务
+                <span id="tasks-scan-existing-tip" class="task-action-tooltip" role="tooltip">从导出目录找回任务记录</span>
+            </button>
             <button id="tasks-clear-finished" class="secondary-command task-tooltip-trigger" type="button"
                     data-action="clear-finished-export-tasks"
                     title="移除成功、失败和已取消的任务记录">移除已结束任务
@@ -3902,6 +3911,7 @@
             <span>运行 <strong id="task-count-running">0</strong></span>
             <span>完成 <strong id="task-count-succeeded">0</strong></span>
             <span>失败/取消 <strong id="task-count-failed">0</strong></span>
+            <span id="task-scan-result" role="status"></span>
         </div>
         <div class="page-content">
             <div id="export-task-list" class="task-list">
