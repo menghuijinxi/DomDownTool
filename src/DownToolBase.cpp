@@ -602,56 +602,6 @@ namespace
         return DetectImageType(path) != ImageType::Unknown;
     }
 
-	cv::Mat ReadImage(const std::filesystem::path& path)
-	{
-		std::ifstream fileStream(path, std::ios::binary);
-		if (!fileStream.is_open())
-		{
-			return {};
-		}
-
-		std::vector<unsigned char> data(
-			(std::istreambuf_iterator<char>(fileStream)), std::istreambuf_iterator<char>());
-		if (data.empty())
-		{
-			return {};
-		}
-
-		try
-		{
-			return cv::imdecode(data, cv::IMREAD_COLOR);
-		}
-		catch (const cv::Exception&)
-		{
-			return {};
-		}
-	}
-
-	cv::Mat ReadImageUnchanged(const std::filesystem::path& path)
-	{
-		std::ifstream fileStream(path, std::ios::binary);
-		if (!fileStream.is_open())
-		{
-			return {};
-		}
-
-		std::vector<unsigned char> data(
-			(std::istreambuf_iterator<char>(fileStream)), std::istreambuf_iterator<char>());
-		if (data.empty())
-		{
-			return {};
-		}
-
-		try
-		{
-			return cv::imdecode(data, cv::IMREAD_UNCHANGED);
-		}
-		catch (const cv::Exception&)
-		{
-			return {};
-		}
-	}
-
 	cv::Mat EnsureBgra(const cv::Mat& image)
 	{
 		if (image.empty())
@@ -679,9 +629,10 @@ namespace
 		return {};
 	}
 
-	cv::Mat ReadBgraTile(const std::filesystem::path& path, uint32_t tileSize)
+    cv::Mat ReadBgraTile(const DownTool::TileCacheReader& reader,
+                         const std::filesystem::path& path, uint32_t tileSize)
 	{
-		cv::Mat image = EnsureBgra(ReadImageUnchanged(path));
+        cv::Mat image = EnsureBgra(reader.Read(path, cv::IMREAD_UNCHANGED));
 		if (image.empty())
 		{
 			return {};
@@ -3003,6 +2954,7 @@ void DownTool::DownToolBase::StartDown()
 	bStop = false;
     downloadStage_ = "下载瓦片";
     downloadError_.clear();
+    corruptTileFilesDetected_ = false;
     if (IsStopRequested())
 	{
 		return;
@@ -3062,9 +3014,9 @@ void DownTool::DownToolBase::StartDown()
         DowningCount = static_cast<int32_t>(targetTiles.size() - failedTiles.size());
         ReportProgress("下载失败", GetDowningCount(), TotalDownCount, failedTiles.size());
     }
-	else if (!IsStopRequested() && (PostProcessEnabled ||
-		PostProcessMaxZoomOnlyEnabled || PostProcessMergedImageEnabled ||
-		PostProcessFbxEnabled))
+    if (!ReportCorruptTileFiles() && failedTiles.empty() && !IsStopRequested() &&
+        (PostProcessEnabled || PostProcessMaxZoomOnlyEnabled || PostProcessMergedImageEnabled ||
+         PostProcessFbxEnabled))
 	{
 		RunPostProcess();
 	}
@@ -3948,7 +3900,7 @@ bool DownTool::DownToolBase::RepairTilesFromParent(
 		return false;
 	}
 
-	cv::Mat parentImage = ReadImage(parentPath);
+	cv::Mat parentImage = tileCacheReader_.Read(parentPath, cv::IMREAD_COLOR);
 	if (parentImage.empty())
 	{
 		return false;
@@ -4089,6 +4041,19 @@ bool DownTool::DownToolBase::PrepareFbxDownloadRange()
     return true;
 }
 
+bool DownTool::DownToolBase::ReportCorruptTileFiles()
+{
+    const auto error = tileCacheReader_.RemoveCorruptFiles();
+    if (error.empty())
+    {
+        return false;
+    }
+    corruptTileFilesDetected_ = true;
+    downloadError_ = downloadError_.empty() ? error : error + " " + downloadError_;
+    fmt::print("{}\n", error);
+    return true;
+}
+
 void DownTool::DownToolBase::RunPostProcess()
 {
     if (!PrepareFbxDownloadRange())
@@ -4125,6 +4090,10 @@ void DownTool::DownToolBase::RunPostProcess()
 	{
 		auto phaseStartTime = std::chrono::steady_clock::now();
 		maxZoomTilesReady = GeneratePostProcessMaxZoomTiles(targetTiles);
+        if (ReportCorruptTileFiles())
+        {
+            return;
+        }
 		fmt::print("最高层级后处理耗时：{:.2f}s\n", SecondsSince(phaseStartTime));
 	}
 
@@ -4134,6 +4103,10 @@ void DownTool::DownToolBase::RunPostProcess()
 		{
 			auto phaseStartTime = std::chrono::steady_clock::now();
 			GeneratePostProcessLowerZoomTiles(targetTiles);
+            if (ReportCorruptTileFiles())
+            {
+                return;
+            }
 			fmt::print("低层级金字塔后处理耗时：{:.2f}s\n", SecondsSince(phaseStartTime));
 			if (IsStopRequested())
 			{
@@ -4160,13 +4133,22 @@ void DownTool::DownToolBase::RunPostProcess()
 		{
 			fmt::print("后处理警告：合并大图生成失败或不完整。\n");
 		}
+        if (ReportCorruptTileFiles())
+        {
+            return;
+        }
 		fmt::print("合并大图后处理耗时：{:.2f}s\n", SecondsSince(phaseStartTime));
 	}
 
 	if (!IsStopRequested() && PostProcessFbxEnabled)
 	{
 		const auto phaseStartTime = std::chrono::steady_clock::now();
-		if (!maxZoomTilesReady || !GenerateFbxTextures(fbxLayout))
+        const bool texturesReady = maxZoomTilesReady && GenerateFbxTextures(fbxLayout);
+        if (ReportCorruptTileFiles())
+        {
+            return;
+        }
+        if (!texturesReady)
         {
             if (!IsStopRequested())
             {
@@ -4407,7 +4389,8 @@ void DownTool::DownToolBase::GeneratePostProcessLowerZoomTiles(
 							continue;
 						}
 						const cv::Mat childImage =
-							ReadBgraTile(GetPostProcessTileFilePath(childTile), TileSize);
+                            ReadBgraTile(tileCacheReader_, GetPostProcessTileFilePath(childTile),
+                                         TileSize);
 						if (childImage.empty())
 						{
 							continue;
@@ -4495,7 +4478,8 @@ cv::Mat DownTool::DownToolBase::ReadPostProcessTileRegion(
 			return {};
 		}
 
-		return ResizeImageToSize(ReadBgraTile(sourcePath, TileSize), outputWidth, outputHeight);
+        return ResizeImageToSize(ReadBgraTile(tileCacheReader_, sourcePath, TileSize),
+                                 outputWidth, outputHeight);
 	}
 
 	const int tileSize = static_cast<int>(TileSize);
@@ -4569,7 +4553,7 @@ cv::Mat DownTool::DownToolBase::ReadPostProcessTileRegion(
 			continue;
 		}
 
-		cv::Mat sourceImage = ReadBgraTile(sourcePath, TileSize);
+        cv::Mat sourceImage = ReadBgraTile(tileCacheReader_, sourcePath, TileSize);
 		if (!sourceImage.empty())
 		{
 			sourceImages.emplace(sourceTile, std::move(sourceImage));
@@ -4796,7 +4780,7 @@ bool DownTool::DownToolBase::GeneratePostProcessMergedImage(
 			const bool useGeneratedTile =
 				postProcessTilesAvailable || isSampleTileFullyCovered(tile);
 			const cv::Mat tileImage = useGeneratedTile ?
-				ReadBgraTile(GetPostProcessTileFilePath(tile), TileSize) :
+                ReadBgraTile(tileCacheReader_, GetPostProcessTileFilePath(tile), TileSize) :
 				ReadPostProcessTileRegion(tile, Zoom, tileSize, tileSize);
 			if (tileImage.empty())
 			{
@@ -5420,7 +5404,7 @@ bool DownTool::DownToolBase::GenerateFbxTextures(const FbxTileLayout& layout) co
 				CV_8UC4,
 				cv::Scalar(0, 0, 0, 0));
 		}
-		return ReadBgraTile(GetPostProcessTileFilePath(tile), TileSize);
+        return ReadBgraTile(tileCacheReader_, GetPostProcessTileFilePath(tile), TileSize);
 	};
 
 	std::atomic_uint32_t processedCount = 0;
@@ -5507,7 +5491,7 @@ bool DownTool::DownToolBase::WritePostProcessTileFromSourceZoom(
             return false;
         }
 
-        const cv::Mat sourceImage = ReadImageUnchanged(sourcePath);
+        const cv::Mat sourceImage = tileCacheReader_.Read(sourcePath, cv::IMREAD_UNCHANGED);
         if (sourceImage.empty())
         {
             return false;

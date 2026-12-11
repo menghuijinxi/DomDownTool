@@ -1,7 +1,6 @@
 #include "scene_raster.h"
 
 #include <cmath>
-#include <fstream>
 #include <stdexcept>
 
 #include <opencv2/imgcodecs.hpp>
@@ -9,6 +8,7 @@
 
 #include "BaiduDown.h"
 #include "TianDiTuMultidateDown.h"
+#include "TileCacheReader.h"
 
 namespace scene_raster
 {
@@ -16,19 +16,9 @@ using namespace DownTool;
 namespace fs = std::filesystem;
 namespace
 {
-cv::Mat ReadTile(const fs::path &p)
+cv::Mat ReadTile(const fs::path &p, const TileCacheReader& reader)
 {
-    std::ifstream file(p, std::ios::binary);
-    if (!file)
-    {
-        return {};
-    }
-    std::vector<unsigned char> bytes{std::istreambuf_iterator<char>(file), {}};
-    if (bytes.empty())
-    {
-        return {};
-    }
-    cv::Mat tile = cv::imdecode(bytes, cv::IMREAD_UNCHANGED);
+    cv::Mat tile = reader.Read(p, cv::IMREAD_UNCHANGED);
     if (tile.size() != cv::Size(256, 256) || tile.depth() != CV_8U)
     {
         return {};
@@ -73,6 +63,15 @@ cv::Mat Load(DownToolBase &source, const cv::Rect &crop, const fs::path &cache, 
     };
     cv::Mat image(crop.size(), CV_8UC4);
     std::vector<cv::Point> missing;
+    TileCacheReader reader;
+    auto reportDamage = [&reader, offline]() {
+        const auto error = reader.RemoveCorruptFiles();
+        if (!error.empty())
+        {
+            throw std::runtime_error(offline ? error + "离线运行时，请先补回瓦片或移除 --offline 再试。"
+                                             : error);
+        }
+    };
     auto copy = [&](int tx, int ty) {
         const auto path = tilePath(tx, ty);
         if (!fs::exists(path) ||
@@ -80,7 +79,7 @@ cv::Mat Load(DownToolBase &source, const cv::Rect &crop, const fs::path &cache, 
         {
             return false;
         }
-        const auto tile = ReadTile(path);
+        const auto tile = ReadTile(path, reader);
         if (tile.empty())
         {
             return false;
@@ -99,6 +98,7 @@ cv::Mat Load(DownToolBase &source, const cv::Rect &crop, const fs::path &cache, 
             }
         }
     }
+    reportDamage();
     if (!missing.empty() && !offline)
     {
         source.SetMaxDownQueue(12);
@@ -120,6 +120,7 @@ cv::Mat Load(DownToolBase &source, const cv::Rect &crop, const fs::path &cache, 
     {
         if (!copy(p.x, p.y))
         {
+            reportDamage();
             throw std::runtime_error("Missing native tile: " + std::to_string(zoom) + "/" +
                                      std::to_string(p.x) + "/" + std::to_string(nativeY(p.y)));
         }

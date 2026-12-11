@@ -16,6 +16,7 @@
 #include "FbxDistanceLod.h"
 #include "GeographicPolygon.h"
 #include "TerrainFlattenRegion.h"
+#include "TileCacheReader.h"
 #include "curl/curl.h"
 
 namespace cv
@@ -201,6 +202,9 @@ namespace DownTool
 
         std::string downloadStage_ = "下载瓦片";
         std::string downloadError_;
+        TileCacheReader tileCacheReader_;
+        bool corruptTileFilesDetected_ = false;
+        bool ReportCorruptTileFiles();
 
         [[nodiscard]] bool IsStopRequested() const;
 

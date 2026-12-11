@@ -13,7 +13,7 @@ exe = Path(sys.argv[1]).resolve()
 def run(*args, success=True):
     result = subprocess.run([str(exe), *map(str, args)], capture_output=True)
     assert (result.returncode == 0) == success, result.stderr.decode("utf-8", "replace")
-    return result.stdout
+    return result.stdout if success else result.stderr
 
 def chunk(kind, data):
     return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind+data))
@@ -73,6 +73,10 @@ with tempfile.TemporaryDirectory(dir=test_root) as tmp:
             path=cache/"22"/str(x)/f"{y}.png"
             path.parent.mkdir(parents=True,exist_ok=True)
             path.write_bytes(data)
+    path.write_bytes(data[:16])
+    error = run(*args,"--out",out,"--cache",cache,"--offline",success=False).decode("utf-8")
+    assert "损坏" in error and "已删除" in error and str(path) in error and not path.exists()
+    path.write_bytes(data)
     props={"layer":"building","height_m":16}
     ring=[q["wgs84"] for q in origin["corners"]]
     gis=work/"建筑.geojson"

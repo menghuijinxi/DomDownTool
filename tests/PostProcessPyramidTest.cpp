@@ -137,6 +137,109 @@ bool RunDownloadRetryExhaustionTest()
                "重试耗尽后没有报告失败详情，或仍然执行了后处理");
 }
 
+bool RunCorruptCacheRetryTest()
+{
+    const auto root = postprocess_test::MakeTestRoot("corrupt-cache-retry");
+    if (!PrepareDownloadRetryTest(root))
+    {
+        return false;
+    }
+    const auto cache = root / "cache" / "2";
+    const auto good = cache / "0" / "0.png";
+    const auto damaged = cache / "1" / "0.png";
+    const auto second = cache / "2" / "0.png";
+    for (const auto& path : {good, damaged, second})
+    {
+        std::filesystem::create_directories(path.parent_path());
+        std::filesystem::copy_file(root / "valid.png", path);
+    }
+    // 保留合法文件头，模拟掉盘后仅图像正文损坏，下载扫描仍会命中缓存。
+    std::filesystem::resize_file(damaged, 16);
+    std::filesystem::resize_file(second, 16);
+    RetryDownloadDown tool(root / "empty.bin", root / "valid.png", 0);
+    ConfigureDownloadRetryTool(tool, root);
+    tool.StartDown();
+    const auto& error = tool.GetDownloadError();
+    const auto damagedPath = postprocess_test::PathToUtf8String(damaged.lexically_normal());
+    if (!postprocess_test::Require(error.find("损坏") != std::string::npos &&
+                                       error.find("已删除") != std::string::npos &&
+                                       error.find("重新下载") != std::string::npos &&
+                                       error.find(damagedPath) != std::string::npos &&
+                                       !std::filesystem::exists(damaged) &&
+                                       !std::filesystem::exists(second) &&
+                                       std::filesystem::exists(good),
+                                   "未清理并准确报告损坏的源瓦片"))
+    {
+        return false;
+    }
+    tool.StartDown();
+    return postprocess_test::Require(tool.GetDownloadError().empty() &&
+                                         tool.GetRequestCount(0) == 0 &&
+                                         tool.GetRequestCount(1) == 1 &&
+                                         tool.GetRequestCount(2) == 1,
+                                     "重新下载没有仅补回损坏的瓦片") &&
+           postprocess_test::RequireReadableImage(root / "output" / "2" / "1" / "0.png");
+}
+
+bool RunCorruptCacheRecheckTest()
+{
+    const auto root = postprocess_test::MakeTestRoot("corrupt-cache-recheck");
+    if (!PrepareDownloadRetryTest(root))
+    {
+        return false;
+    }
+    DownTool::TileCacheReader reader;
+    const auto tile = root / "valid.png";
+    std::filesystem::resize_file(tile, 16);
+    reader.Read(tile, cv::IMREAD_UNCHANGED);
+    reader.Read(root / "missing.png", cv::IMREAD_UNCHANGED);
+    if (!postprocess_test::WriteSourceTile(tile, 32, cv::Scalar(41, 23, 97, 255)) ||
+        !postprocess_test::Require(reader.RemoveCorruptFiles().find("1 个已恢复") !=
+                                       std::string::npos && std::filesystem::exists(tile),
+                                   "清理缓存时误删已补好的图片或把缺失文件当作损坏"))
+    {
+        return false;
+    }
+#if defined(_WIN32)
+    std::filesystem::resize_file(tile, 16);
+    const std::ifstream heldOpen(tile, std::ios::binary);
+    reader.Read(tile, cv::IMREAD_UNCHANGED);
+    const auto error = reader.RemoveCorruptFiles();
+    return postprocess_test::Require(heldOpen.is_open() && std::filesystem::exists(tile) &&
+                                         error.find("未能清理") != std::string::npos &&
+                                         error.find("手动删除") != std::string::npos &&
+                                         error.find("已删除") == std::string::npos,
+                                     "缓存被占用时没有准确告知用户删除失败及处理方法");
+#else
+    return true;
+#endif
+}
+
+bool RunCorruptGeneratedTileTest()
+{
+    const auto root = postprocess_test::MakeTestRoot("corrupt-generated-tile");
+    if (!PrepareDownloadRetryTest(root))
+    {
+        return false;
+    }
+    RetryDownloadDown tool(root / "empty.bin", root / "valid.png", 0);
+    ConfigureDownloadRetryTool(tool, root);
+    const auto relative = std::filesystem::path("2") / "1" / "0.png";
+    const auto generated = root / "output" / relative;
+    tool.SetProgressCallback([&](const DownTool::DownToolProgress& progress) {
+        if (progress.stage == "转换 XYZ 瓦片" && progress.completed == progress.total)
+        {
+            std::filesystem::resize_file(generated, 16);
+        }
+    });
+    tool.StartDown();
+    return postprocess_test::Require(tool.GetDownloadError().find("已删除 1 个") !=
+                                         std::string::npos && !std::filesystem::exists(generated) &&
+                                         !std::filesystem::exists(root / "output" / "meta.json"),
+                                     "读取已损坏的中间 XYZ 后仍把金字塔作为完整产物") &&
+           postprocess_test::RequireReadableImage(root / "cache" / relative);
+}
+
 bool RunDownloadRetryCancellationTest()
 {
     const std::filesystem::path testRoot =
@@ -490,7 +593,9 @@ struct BlockingPostProcessControl
 
     bool RunTest()
     {
-        if (!RunDownloadRetryRecoveryTest(1) || !RunDownloadRetryRecoveryTest(3) ||
+        if (!RunCorruptCacheRetryTest() || !RunCorruptCacheRecheckTest() ||
+            !RunCorruptGeneratedTileTest() ||
+            !RunDownloadRetryRecoveryTest(1) || !RunDownloadRetryRecoveryTest(3) ||
             !RunDownloadRetryExhaustionTest() || !RunDownloadRetryCancellationTest())
         {
             return false;

@@ -535,7 +535,7 @@ void DownTool::TianDiTuMultidateDown::StartDownWithTransparentEmptyTiles()
 	SetPostProcessMergedImageEnabled(postProcessMergedImageEnabled);
 	SetPostProcessFbxEnabled(postProcessFbxEnabled);
 
-	if (IsStopRequested())
+    if (IsStopRequested() || corruptTileFilesDetected_)
 	{
 		return;
 	}
