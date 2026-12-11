@@ -525,10 +525,10 @@ class ExportTaskManager
     static std::optional<ExportTaskRecord> ReadTaskDirectory(
         const std::filesystem::path& directory, bool& needsSnapshot);
 
-    bool SaveRecords(bool force, std::string_view changedTaskId = {});
+    bool SaveRecords(std::string_view changedTaskId = {});
 
     // 调用方持有 recordsFileMutex_，可将改名、入队和目录发布与持久化串行化。
-    bool SaveLockedRecords(bool force, std::string_view changedTaskId = {});
+    bool SaveLockedRecords(std::string_view changedTaskId = {});
 
     std::optional<std::filesystem::path> WriteTaskSnapshot(const ExportTaskRecord& record) const;
     std::filesystem::path FallbackRecordRoot() const;
@@ -557,7 +557,6 @@ class ExportTaskManager
     std::atomic_bool cancelActive_{false};
     bool stopping_ = false;
     bool publishingOutput_ = false;
-    std::chrono::steady_clock::time_point lastSaveTime_{};
     std::chrono::steady_clock::time_point lastProgressNotificationTime_{};
 };
 

@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cctype>
 #include <cmath>
+#include <cstdio>
 #include <ctime>
 #include <fstream>
 #include <iomanip>
@@ -18,6 +19,9 @@
 #include <thread>
 #include <utility>
 #include <vector>
+
+#include <io.h>
+#include <windows.h>
 
 #include "AmapBuildingFbxExporter.h"
 #include "AmapVectorDownloader.h"
@@ -1677,6 +1681,7 @@ bool IsFinishedState(ExportTaskState state)
 }
 
 const auto kTaskSnapshotName = std::filesystem::u8path("任务记录.json");
+const auto kTaskSnapshotBackup = std::filesystem::u8path("任务记录.json.bak");
 
 Json TaskRecordToJson(const ExportTaskRecord& record)
 {
@@ -1723,29 +1728,100 @@ void MarkInterrupted(ExportTaskRecord& record)
     record.error = "DomDownToolPreview 上次退出时任务尚未完成。";
 }
 
-// 关闭临时文件后在同一目录内替换，写入或替换失败时保留上一版。
 bool WriteRecordJson(const std::filesystem::path& path, const Json& json)
 {
+    const std::string contents = json.dump(2, ' ', false, Json::error_handler_t::replace) + '\n';
     std::filesystem::path temporaryPath = path;
     temporaryPath += "." + MakeTaskId() + ".tmp";
-    std::ofstream output(temporaryPath, std::ios::binary | std::ios::trunc);
-    if (!output)
+    std::FILE* stream = nullptr;
+    if (_wfopen_s(&stream, temporaryPath.c_str(), L"wb") != 0)
     {
         return false;
     }
-    output << json.dump(2, ' ', false, Json::error_handler_t::replace) << '\n';
-    output.close();
-    std::error_code error;
-    if (output)
+    // 先提交文件内容，再发布同卷目录项，避免掉盘时让尚在系统缓存中的文件取代旧记录。
+    const bool flushed = std::fwrite(contents.data(), 1, contents.size(), stream) == contents.size() &&
+                         std::fflush(stream) == 0 && _commit(_fileno(stream)) == 0;
+    const bool closed = std::fclose(stream) == 0;
+    if (flushed && closed && MoveFileExW(temporaryPath.c_str(), path.c_str(),
+                                        MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
     {
-        std::filesystem::rename(temporaryPath, path, error);
-        if (!error)
-        {
-            return true;
-        }
+        return true;
     }
+    std::error_code error;
     std::filesystem::remove(temporaryPath, error);
     return false;
+}
+
+std::optional<ExportTaskRecord> ReadSnapshotFile(const std::filesystem::path& path,
+                                                std::string_view taskId)
+{
+    std::ifstream input(path, std::ios::binary);
+    if (!input)
+    {
+        return std::nullopt;
+    }
+    try
+    {
+        const Json item = Json::parse(input, nullptr, false);
+        const std::string state = GetJsonString(item, "state");
+        if (GetJsonString(item, "id") != taskId || GetJsonString(item, "title").empty() ||
+            state != TaskStateValue(ParseTaskState(state)))
+        {
+            return std::nullopt;
+        }
+        auto record = ReadTaskRecord(item);
+        if (item.contains("configuration") && !record.configuration)
+        {
+            return std::nullopt;
+        }
+        return record;
+    }
+    catch (const Json::exception&)
+    {
+        return std::nullopt;
+    }
+}
+
+bool WriteSnapshotFiles(const std::filesystem::path& directory, const Json& task)
+{
+    const auto primary = directory / kTaskSnapshotName;
+    const auto backup = directory / kTaskSnapshotBackup;
+    if (!task.contains("configuration"))
+    {
+        // 旧转换文本只能重建摘要。不能让它覆盖能恢复参数的副本或销毁损坏原件。
+        const auto& id = task.at("id").get_ref<const std::string&>();
+        const auto saved = ReadSnapshotFile(backup, id);
+        const auto current = ReadSnapshotFile(primary, id);
+        if ((saved && saved->configuration) || (current && current->configuration))
+        {
+            return false;
+        }
+        std::error_code error;
+        if (!current && std::filesystem::is_regular_file(primary, error))
+        {
+            auto damaged = primary;
+            damaged += ".corrupt-" + MakeTaskId();
+            if (!std::filesystem::copy_file(primary, damaged, error))
+            {
+                return false;
+            }
+        }
+    }
+    return WriteRecordJson(primary, task) && WriteRecordJson(backup, task);
+}
+
+bool RemoveCachedSnapshot(const std::filesystem::path& directory)
+{
+    std::error_code error;
+    for (const auto& name : {kTaskSnapshotBackup, kTaskSnapshotName})
+    {
+        std::filesystem::remove(directory / name, error);
+        if (error && error != std::errc::no_such_file_or_directory)
+        {
+            return false;
+        }
+    }
+    return true;
 }
 
 std::optional<std::vector<std::filesystem::path>> ValidatedTaskOutputPaths(
@@ -1954,7 +2030,7 @@ std::string DomDownToolPreview::ExportTaskManager::Enqueue(const ExportConfigura
         const std::lock_guard lock(mutex_);
         records_.insert(records_.begin(), record);
     }
-    if (!SaveLockedRecords(true, taskId))
+    if (!SaveLockedRecords(taskId))
     {
         const std::lock_guard lock(mutex_);
         std::erase_if(records_, [&](const auto& item) { return item.id == taskId; });
@@ -2026,7 +2102,7 @@ bool DomDownToolPreview::ExportTaskManager::Restart(std::string_view taskId,
         record->finishedAt.clear();
         record->error.clear();
     }
-    const bool saved = SaveLockedRecords(true, taskId);
+    const bool saved = SaveLockedRecords(taskId);
     if (!saved)
     {
         {
@@ -2074,7 +2150,7 @@ bool DomDownToolPreview::ExportTaskManager::Rename(std::string_view taskId, std:
         }
         previousTitle = std::exchange(record->title, *taskTitle);
     }
-    if (!SaveLockedRecords(true, taskId))
+    if (!SaveLockedRecords(taskId))
     {
         ExportTaskRecord previous;
         {
@@ -2150,7 +2226,7 @@ bool DomDownToolPreview::ExportTaskManager::Cancel(std::string_view taskId)
             WriteTaskRecordFiles(
                 *queuedConfiguration, std::string(taskId), "已取消", "任务已取消", recordError);
         }
-        SaveLockedRecords(true, taskId);
+        SaveLockedRecords(taskId);
         fileLock.unlock();
         NotifyChanged();
     }
@@ -2171,7 +2247,7 @@ bool DomDownToolPreview::ExportTaskManager::RemoveFinished(std::string_view task
         }
         records_.erase(record);
     }
-    const bool saved = SaveLockedRecords(true);
+    const bool saved = SaveLockedRecords();
     fileLock.unlock();
     NotifyChanged();
     return saved;
@@ -2213,9 +2289,7 @@ bool DomDownToolPreview::ExportTaskManager::DeleteFinishedOutput(
         }
     }
     const auto fallback = FallbackRecordRoot() / outputPaths->front().filename();
-    std::error_code removeError;
-    std::filesystem::remove(fallback / kTaskSnapshotName, removeError);
-    if (removeError && removeError != std::errc::no_such_file_or_directory)
+    if (!RemoveCachedSnapshot(fallback))
     {
         error = "无法删除缓存中的任务记录：" + PathToUtf8(fallback);
         return false;
@@ -2224,7 +2298,7 @@ bool DomDownToolPreview::ExportTaskManager::DeleteFinishedOutput(
         const std::lock_guard lock(mutex_);
         std::erase_if(records_, [&](const auto& item) { return item.id == taskId; });
     }
-    if (!SaveLockedRecords(true))
+    if (!SaveLockedRecords())
     {
         error = "导出文件已删除，但任务路径索引写入失败。";
         return false;
@@ -2247,7 +2321,7 @@ void DomDownToolPreview::ExportTaskManager::ClearFinished()
                            }),
                        records_.end());
     }
-    SaveLockedRecords(true);
+    SaveLockedRecords();
     fileLock.unlock();
     NotifyChanged();
 }
@@ -2287,7 +2361,7 @@ void DomDownToolPreview::ExportTaskManager::WorkerLoop()
             record->state = ExportTaskState::Running;
             record->stage = "准备导出";
         }
-        SaveRecords(true, queuedExport.taskId);
+        SaveRecords(queuedExport.taskId);
         NotifyChanged();
 
         std::string error;
@@ -2385,8 +2459,7 @@ bool DomDownToolPreview::ExportTaskManager::RunReplacementExport(const QueuedExp
                 published.stage = ExportTaskStateName(published.state);
                 published.finishedAt = CurrentTimeText();
                 published.progress = 1.;
-                succeeded = WriteRecordJson(stagingRoot / kTaskSnapshotName,
-                                            TaskRecordToJson(published));
+                succeeded = WriteSnapshotFiles(stagingRoot, TaskRecordToJson(published));
                 if (succeeded)
                 {
                     succeeded = PublishTaskOutput(taskRoot, stagingRoot, error);
@@ -3595,7 +3668,6 @@ void DomDownToolPreview::ExportTaskManager::UpdateProgress(
     {
         return;
     }
-    SaveRecords(false, taskId);
     NotifyChanged();
 }
 
@@ -3620,7 +3692,7 @@ void DomDownToolPreview::ExportTaskManager::FinishTask(
             record->progress = 1.;
         }
     }
-    if (!SaveRecords(true, taskId))
+    if (!SaveRecords(taskId))
     {
         const std::lock_guard lock(mutex_);
         const auto record = std::ranges::find(records_, taskId, &ExportTaskRecord::id);
@@ -3736,7 +3808,7 @@ void DomDownToolPreview::ExportTaskManager::LoadRecords()
     }
     if (migrate)
     {
-        SaveRecords(true);
+        SaveRecords();
     }
 }
 
@@ -3744,47 +3816,43 @@ std::optional<DomDownToolPreview::ExportTaskRecord>
 DomDownToolPreview::ExportTaskManager::ReadTaskSnapshot(
     const std::filesystem::path& taskDirectory, bool& needsSnapshot)
 {
-    std::ifstream input(taskDirectory / kTaskSnapshotName, std::ios::binary);
-    if (!input)
+    const auto id = PathToUtf8(taskDirectory.filename());
+    auto record = ReadSnapshotFile(taskDirectory / kTaskSnapshotName, id);
+    if (!record || !record->configuration)
     {
-        return std::nullopt;
-    }
-    const Json item = Json::parse(input, nullptr, false);
-    const std::string state = GetJsonString(item, "state");
-    if (GetJsonString(item, "id") != PathToUtf8(taskDirectory.filename()) ||
-        GetJsonString(item, "title").empty() || state != TaskStateValue(ParseTaskState(state)))
-    {
-        return std::nullopt;
-    }
-    try
-    {
-        ExportTaskRecord record = ReadTaskRecord(item);
-        if (!IsFinishedState(record.state))
+        // 早期版本可能已经从转换文本生成了无配置摘要，完整副本优先于该摘要。
+        auto backup = ReadSnapshotFile(taskDirectory / kTaskSnapshotBackup, id);
+        if (backup && (!record || backup->configuration))
         {
-            MarkInterrupted(record);
+            record = std::move(backup);
             needsSnapshot = true;
         }
-        if (taskDirectory.parent_path().filename() == std::filesystem::u8path("导出任务"))
-        {
-            std::string pathError;
-            const auto paths = ValidatedTaskOutputPaths(record, pathError);
-            const auto actual = std::filesystem::absolute(taskDirectory).lexically_normal();
-            if (!paths || std::ranges::find(*paths, actual) == paths->end())
-            {
-                record.outputPath = PathToUtf8(actual);
-                if (record.configuration)
-                {
-                    record.configuration->outputRoot = actual.parent_path().parent_path();
-                }
-                needsSnapshot = true;
-            }
-        }
-        return record;
     }
-    catch (const Json::exception&)
+    if (!record)
     {
         return std::nullopt;
     }
+    if (!IsFinishedState(record->state))
+    {
+        MarkInterrupted(*record);
+        needsSnapshot = true;
+    }
+    if (taskDirectory.parent_path().filename() == std::filesystem::u8path("导出任务"))
+    {
+        std::string pathError;
+        const auto paths = ValidatedTaskOutputPaths(*record, pathError);
+        const auto actual = std::filesystem::absolute(taskDirectory).lexically_normal();
+        if (!paths || std::ranges::find(*paths, actual) == paths->end())
+        {
+            record->outputPath = PathToUtf8(actual);
+            if (record->configuration)
+            {
+                record->configuration->outputRoot = actual.parent_path().parent_path();
+            }
+            needsSnapshot = true;
+        }
+    }
+    return record;
 }
 
 std::optional<std::filesystem::path>
@@ -3800,7 +3868,7 @@ DomDownToolPreview::ExportTaskManager::WriteTaskSnapshot(const ExportTaskRecord&
         {
             if (std::filesystem::is_directory(path, error))
             {
-                if (!WriteRecordJson(path / kTaskSnapshotName, task))
+                if (!WriteSnapshotFiles(path, task))
                 {
                     return std::nullopt;
                 }
@@ -3824,7 +3892,7 @@ DomDownToolPreview::ExportTaskManager::WriteTaskSnapshot(const ExportTaskRecord&
     }
     const auto fallback = FallbackRecordRoot() / std::filesystem::u8path(record.id);
     std::filesystem::create_directories(fallback, error);
-    if (error || !WriteRecordJson(fallback / kTaskSnapshotName, task))
+    if (error || !WriteSnapshotFiles(fallback, task))
     {
         return std::nullopt;
     }
@@ -3837,26 +3905,19 @@ std::filesystem::path DomDownToolPreview::ExportTaskManager::FallbackRecordRoot(
         .lexically_normal();
 }
 
-bool DomDownToolPreview::ExportTaskManager::SaveRecords(bool force, std::string_view changedTaskId)
+bool DomDownToolPreview::ExportTaskManager::SaveRecords(std::string_view changedTaskId)
 {
     const std::lock_guard fileLock(recordsFileMutex_);
-    return SaveLockedRecords(force, changedTaskId);
+    return SaveLockedRecords(changedTaskId);
 }
 
 bool DomDownToolPreview::ExportTaskManager::SaveLockedRecords(
-    bool force, std::string_view changedTaskId)
+    std::string_view changedTaskId)
 {
     std::vector<ExportTaskRecord> changed;
     std::vector<std::string> ids;
     {
         const std::lock_guard lock(mutex_);
-        const auto now = std::chrono::steady_clock::now();
-        if (!force && lastSaveTime_ != std::chrono::steady_clock::time_point{} &&
-            now - lastSaveTime_ < std::chrono::milliseconds(500))
-        {
-            return true;
-        }
-        lastSaveTime_ = now;
         for (const auto& record : records_)
         {
             ids.push_back(record.id);
@@ -3959,7 +4020,7 @@ bool DomDownToolPreview::ExportTaskManager::WritePathIndex(
                 current != recordDirectories_.end() && current->second != previous)
             {
                 // 输出盘恢复可用，正式记录和索引均已落盘后再清理原缓存副本。
-                std::filesystem::remove(previous / kTaskSnapshotName, directoryError);
+                RemoveCachedSnapshot(previous);
             }
         }
     }

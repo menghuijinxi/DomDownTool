@@ -5,7 +5,6 @@
 #include <ctime>
 #include <fstream>
 #include <map>
-#include <set>
 
 #include "fmt/chrono.h"
 
@@ -161,7 +160,8 @@ bool ExportTaskManager::ScanExistingTasks(const std::filesystem::path& directory
     struct LocatedTask
     {
         ExportTaskRecord record;
-        std::filesystem::path savedDirectory;
+        std::filesystem::path directory;
+        bool needsSnapshot;
     };
     std::vector<LocatedTask> found;
     for (const auto& scanRoot : roots)
@@ -196,8 +196,7 @@ bool ExportTaskManager::ScanExistingTasks(const std::filesystem::path& directory
                         }
                         needsSnapshot = true;
                     }
-                    found.push_back({std::move(*record),
-                                     needsSnapshot ? std::filesystem::path{} : path});
+                    found.push_back({std::move(*record), path, needsSnapshot});
                     continue;
                 }
             }
@@ -210,23 +209,47 @@ bool ExportTaskManager::ScanExistingTasks(const std::filesystem::path& directory
         }
     }
     size_t added = 0;
+    bool updated = false;
     {
         const std::lock_guard lock(mutex_);
-        std::set<std::string> knownIds;
-        for (const auto& record : records_)
+        std::map<std::string, size_t> positions;
+        for (size_t index = 0; index < records_.size(); ++index)
         {
-            knownIds.insert(record.id);
+            positions.emplace(records_[index].id, index);
         }
-        for (auto& [record, savedDirectory] : found)
+        for (auto& [record, path, needsSnapshot] : found)
         {
-            if (knownIds.insert(record.id).second)
+            const auto [position, inserted] = positions.emplace(record.id, records_.size());
+            if (inserted)
             {
-                if (!savedDirectory.empty())
+                if (!needsSnapshot)
                 {
-                    recordDirectories_[record.id] = savedDirectory;
+                    recordDirectories_[record.id] = path;
                 }
                 records_.push_back(std::move(record));
                 ++added;
+                continue;
+            }
+            // 同一目录的已知任务也可能在本次运行中掉盘。保留内存里的最新配置和运行状态。
+            auto& existing = records_[position->second];
+            const auto registered = recordDirectories_.find(existing.id);
+            if (registered == recordDirectories_.end() || registered->second != path ||
+                existing.state == ExportTaskState::Running || existing.state == ExportTaskState::Queued)
+            {
+                continue;
+            }
+            if (!existing.configuration && record.configuration)
+            {
+                existing = std::move(record);
+                updated = true;
+            }
+            else if (existing.configuration && !record.configuration)
+            {
+                needsSnapshot = true;
+            }
+            if (needsSnapshot)
+            {
+                recordDirectories_.erase(registered);
             }
         }
         if (added != 0)
@@ -236,7 +259,7 @@ bool ExportTaskManager::ScanExistingTasks(const std::filesystem::path& directory
                              { return left.createdAt > right.createdAt; });
         }
     }
-    const bool saved = found.empty() || SaveLockedRecords(true);
+    const bool saved = found.empty() || SaveLockedRecords();
     fileLock.unlock();
     message = fmt::format("找回 {} 个任务，{} 个已在列表中，跳过 {} 个目录。",
                           added, found.size() - added, skipped);
@@ -244,7 +267,7 @@ bool ExportTaskManager::ScanExistingTasks(const std::filesystem::path& directory
     {
         message += "任务索引写入失败。请检查 cache 目录的写入权限和磁盘空间后重新扫描。";
     }
-    if (added != 0)
+    if (added != 0 || updated)
     {
         NotifyChanged();
     }

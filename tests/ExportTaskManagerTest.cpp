@@ -129,6 +129,8 @@ struct BlockingDownloaderControl
     std::atomic_bool started = false;
     std::atomic_bool stopObserved = false;
     std::atomic_bool allowFinish = false;
+    std::atomic_bool reportProgress = false;
+    std::atomic_bool progressDelivered = false;
 };
 
 class BlockingDownloader final : public DownTool::DownToolBase
@@ -145,6 +147,11 @@ class BlockingDownloader final : public DownTool::DownToolBase
         while (!bStop.load(std::memory_order_relaxed) &&
                !control_->allowFinish.load(std::memory_order_acquire))
         {
+            if (control_->reportProgress.exchange(false))
+            {
+                ReportProgress("测试下载进度", 3, 10);
+                control_->progressDelivered = true;
+            }
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
         if (bStop.load(std::memory_order_relaxed))
@@ -1908,6 +1915,100 @@ bool verifyTaskRecovery(const std::filesystem::path& testRoot)
                    "重建索引后重启未保留全部任务或未备份损坏原件");
 }
 
+bool verifySnapshotDurability(const std::filesystem::path& testRoot)
+{
+    using namespace DomDownToolPreview;
+    using postprocess_test::Require;
+    const auto root = testRoot / "snapshot-durability";
+    const auto index = root / "index.json";
+    const auto configuration = makeCancelableConfiguration(root / "output");
+    const auto control = std::make_shared<BlockingDownloaderControl>();
+    std::filesystem::path primary;
+    std::filesystem::path backup;
+    std::string error;
+    {
+        ExportTaskManager manager({}, index, [&](std::string_view)
+                                  { return std::make_unique<BlockingDownloader>(control); });
+        const std::string id = manager.Enqueue(configuration);
+        primary = ExportTaskOutputRoot(configuration, id) / std::filesystem::u8path("任务记录.json");
+        backup = primary;
+        backup += ".bak";
+        if (!waitForCondition([&] { return control->started.load(); }))
+        {
+            control->allowFinish = true;
+            return Require(false, "模拟下载没有开始");
+        }
+        const auto before = readTextFile(primary);
+        const auto stamp = std::filesystem::last_write_time(primary) - std::chrono::hours(1);
+        std::filesystem::last_write_time(primary, stamp);
+        // 跨过旧版的 500 ms 持久化间隔，确保能发现按进度重写同内容的回归。
+        std::this_thread::sleep_for(std::chrono::milliseconds(550));
+        control->reportProgress = true;
+        const bool delivered = waitForCondition([&] { return control->progressDelivered.load(); });
+        const auto records = manager.GetRecords();
+        const bool notified = !records.empty() && records.front().completed == 3;
+        const bool unchanged = readTextFile(primary) == before &&
+                               std::filesystem::last_write_time(primary) == stamp;
+        control->allowFinish = true;
+        if (!Require(notified && delivered && unchanged, "实时进度未更新或重写了任务记录") ||
+            !Require(waitForFinished(manager, id) && manager.Rename(id, "掉盘恢复测试", error),
+                     "未能保存测试任务"))
+        {
+            return false;
+        }
+    }
+    const auto saved = loadJsonFile(primary);
+    if (!Require(saved.contains("configuration") && loadJsonFile(backup) == saved,
+                 "关键状态未留下完整的任务副本"))
+    {
+        return false;
+    }
+    for (int damage = 0; damage < 4; ++damage)
+    {
+        if (damage == 0)
+        {
+            std::ofstream(primary, std::ios::binary) << "{\"id\":";
+        }
+        else if (damage == 1)
+        {
+            std::filesystem::remove(primary);
+        }
+        else
+        {
+            Json summary = saved;
+            if (damage == 2)
+            {
+                summary.erase("configuration");
+            }
+            else
+            {
+                summary["configuration"] = "damaged";
+            }
+            std::ofstream(primary, std::ios::binary) << summary.dump();
+        }
+        ExportTaskManager reopened({}, index);
+        const auto records = reopened.GetRecords();
+        if (!Require(records.size() == 1 && records.front().title == "掉盘恢复测试" &&
+                         records.front().configuration && loadJsonFile(primary) == saved &&
+                         loadJsonFile(backup) == saved, "启动时未能从完整副本恢复参数和名称"))
+        {
+            return false;
+        }
+    }
+    std::filesystem::remove(index);
+    std::filesystem::remove(primary);
+    ExportTaskManager rescan({}, index);
+    if (!Require(rescan.ScanExistingTasks(configuration.outputRoot, error) &&
+                     loadJsonFile(primary) == saved, "索引和主记录同时丢失后未能扫描副本恢复"))
+    {
+        return false;
+    }
+    std::ofstream(primary, std::ios::binary) << "{";
+    return Require(rescan.ScanExistingTasks(configuration.outputRoot, error) &&
+                       rescan.GetRecords().size() == 1 && loadJsonFile(primary) == saved,
+                   "已登记任务在运行中损坏后未能原地扫描修复");
+}
+
 bool verifyPathOnlyIndex(const std::filesystem::path& testRoot)
 {
     using namespace DomDownToolPreview;
@@ -2018,7 +2119,8 @@ bool runTest()
     {
         return false;
     }
-    if (!verifyPathOnlyIndex(testRoot) || !verifyTaskRecovery(testRoot) ||
+    if (!verifySnapshotDurability(testRoot) || !verifyPathOnlyIndex(testRoot) ||
+        !verifyTaskRecovery(testRoot) ||
         !verifyCesiumConfiguration(testRoot) || !verifyRestartAndRename(testRoot) ||
         !verifyPerTileFbxConfiguration(testRoot) || !verifyDownloadRetryFailure(testRoot))
     {
