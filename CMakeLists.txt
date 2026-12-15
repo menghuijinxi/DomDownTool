@@ -60,7 +60,7 @@ IF(WIN32)
     add_compile_options("$<$<CXX_COMPILER_ID:MSVC>:/Zc:__cplusplus>")
 ENDIF()
 
-project ("DomDownTool" VERSION 1.3.2.0)
+project ("DomDownTool" VERSION 1.4.0.0)
 
 function(domdowntool_configure_msvc_ninja_dependencies)
     if(NOT MSVC OR NOT CMAKE_GENERATOR MATCHES "^Ninja")
@@ -121,6 +121,7 @@ if(DEFINED DOMDOWNTOOL_MSVC_TOOLSET_VERSION)
 endif()
 
 find_package(fmt CONFIG REQUIRED)
+find_package(spdlog CONFIG REQUIRED)
 find_package(CURL REQUIRED)
 find_package(OpenCV REQUIRED)
 find_package(OpenSSL REQUIRED)
@@ -135,7 +136,9 @@ set(DOMDOWNTOOL_LIBRARIES
     nlohmann_json::nlohmann_json
     LibXml2::LibXml2
     ${GeographicLib_LIBRARIES}
-    fmt::fmt-header-only
+    # spdlog 链接编译版 fmt；项目也用编译版，避免和纯头文件版混用时出现重复符号。
+    fmt::fmt
+    spdlog::spdlog
     CURL::libcurl
     ${OpenCV_LIBS}
     OpenSSL::Crypto
@@ -263,7 +266,8 @@ if(DOMDOWNTOOL_BUILD_PREVIEW)
     ${CMAKE_CURRENT_SOURCE_DIR}/resources/preview/GitHubUpdate.ps1
     ${CMAKE_CURRENT_SOURCE_DIR}/resources/preview/DomDownTool.ico)
   set_property(SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/src/preview_main.cpp
-    APPEND PROPERTY COMPILE_DEFINITIONS DOMDOWNTOOL_PREVIEW_VERSION=L"${PROJECT_VERSION}")
+    APPEND PROPERTY COMPILE_DEFINITIONS DOMDOWNTOOL_PREVIEW_VERSION=L"${PROJECT_VERSION}"
+    DOMDOWNTOOL_PREVIEW_VERSION_UTF8="${PROJECT_VERSION}")
   target_link_libraries(DomDownToolPreview PRIVATE
     DomDownToolCore
     SkiaUI::SkuiWin32Dx12
@@ -303,33 +307,21 @@ if(EXISTS "${Ktx_DIR}/copyright")
   endforeach()
 endif()
 
-if(EXISTS "${polyclipping_DIR}/copyright")
-  foreach(target_name IN ITEMS DomDownTool AmapGisDownload SceneSatellite DomDownToolPreview)
-    if(TARGET ${target_name})
-      add_custom_command(TARGET ${target_name} POST_BUILD
-        COMMAND "${CMAKE_COMMAND}" -E make_directory
-          "$<TARGET_FILE_DIR:${target_name}>/licenses/polyclipping"
-        COMMAND "${CMAKE_COMMAND}" -E copy_if_different
-          "${polyclipping_DIR}/copyright"
-          "$<TARGET_FILE_DIR:${target_name}>/licenses/polyclipping/copyright"
-        VERBATIM)
-    endif()
-  endforeach()
-endif()
-
-if(EXISTS "${shapelib_DIR}/copyright")
-  foreach(target_name IN ITEMS DomDownTool AmapGisDownload SceneSatellite DomDownToolPreview)
-    if(TARGET ${target_name})
-      add_custom_command(TARGET ${target_name} POST_BUILD
-        COMMAND "${CMAKE_COMMAND}" -E make_directory
-          "$<TARGET_FILE_DIR:${target_name}>/licenses/shapelib"
-        COMMAND "${CMAKE_COMMAND}" -E copy_if_different
-          "${shapelib_DIR}/copyright"
-          "$<TARGET_FILE_DIR:${target_name}>/licenses/shapelib/copyright"
-        VERBATIM)
-    endif()
-  endforeach()
-endif()
+foreach(package_name IN ITEMS polyclipping shapelib spdlog)
+  if(EXISTS "${${package_name}_DIR}/copyright")
+    foreach(target_name IN ITEMS DomDownTool AmapGisDownload SceneSatellite DomDownToolPreview)
+      if(TARGET ${target_name})
+        add_custom_command(TARGET ${target_name} POST_BUILD
+          COMMAND "${CMAKE_COMMAND}" -E make_directory
+            "$<TARGET_FILE_DIR:${target_name}>/licenses/${package_name}"
+          COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+            "${${package_name}_DIR}/copyright"
+            "$<TARGET_FILE_DIR:${target_name}>/licenses/${package_name}/copyright"
+          VERBATIM)
+      endif()
+    endforeach()
+  endif()
+endforeach()
 
 enable_testing()
 
@@ -481,6 +473,11 @@ add_domdown_test(AdministrativeLabelTest
     ${CMAKE_CURRENT_SOURCE_DIR}/tests/AdministrativeLabelTest.cpp)
 add_domdown_test(GisMergedImageScaleTest
     ${CMAKE_CURRENT_SOURCE_DIR}/tests/GisMergedImageScaleTest.cpp)
+add_domdown_test(AppLogTest
+    ${CMAKE_CURRENT_SOURCE_DIR}/tests/AppLogTest.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/preview/SearchTrace.cpp)
+add_domdown_test(DownloadFailureLogTest
+    ${CMAKE_CURRENT_SOURCE_DIR}/tests/DownloadFailureLogTest.cpp)
 if(WIN32)
   add_domdown_test(LineLabelRenderTest
       ${CMAKE_CURRENT_SOURCE_DIR}/tests/LineLabelRenderTest.cpp)
@@ -650,7 +647,7 @@ if(DOMDOWNTOOL_BUILD_PREVIEW)
   add_executable(GuiStandardStreamsTest WIN32
     ${CMAKE_CURRENT_SOURCE_DIR}/tests/GuiStandardStreamsTest.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/preview/GuiStandardStreams.cpp)
-  target_link_libraries(GuiStandardStreamsTest PRIVATE fmt::fmt-header-only)
+  target_link_libraries(GuiStandardStreamsTest PRIVATE fmt::fmt)
   target_include_directories(GuiStandardStreamsTest PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_compile_definitions(GuiStandardStreamsTest PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)

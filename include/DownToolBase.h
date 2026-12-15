@@ -202,9 +202,19 @@ namespace DownTool
 
         std::string downloadStage_ = "下载瓦片";
         std::string downloadError_;
+        // 本次下载按原因统计的请求失败次数，例如 "HTTP 403"；结束时写进日志和错误提示。
+        std::map<std::string, uint32_t> requestFailureCounts_;
+        // 本次下载遇到的瓦片级问题条数，只在下载线程读写。
+        uint32_t tileIssueCount_ = 0;
         TileCacheReader tileCacheReader_;
         bool corruptTileFilesDetected_ = false;
         bool ReportCorruptTileFiles();
+
+        // 记一条瓦片级问题，返回是否还应逐条写日志；大范围失败时只记前面一部分。
+        [[nodiscard]] bool ShouldLogTileIssue();
+
+        // 按次数从多到少列出请求失败原因，例如 "HTTP 403 ×120，Timeout was reached (curl 28) ×3"。
+        [[nodiscard]] std::string FormatRequestFailureSummary() const;
 
         [[nodiscard]] bool IsStopRequested() const;
 

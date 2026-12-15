@@ -799,8 +799,9 @@ void DomDownToolPreview::TianDiTuMultidateWebViewSession::dispatchFetchRequest(
         return;
     }
 
-    writeSearchTrace("TianDiTuWebView", "fetch_dispatch_start",
-                     fmt::format("id={}", requestId));
+    // 下载历史时相时每个瓦片都走这里，成功路径只按 debug 级别记录。
+    writeSearchDebugTrace("TianDiTuWebView", "fetch_dispatch_start",
+                          fmt::format("id={}", requestId));
     const webview::noresult dispatchResult = webView->dispatch(
         [this, webView, requestId, url = std::move(url), binaryBody]
         {
@@ -827,8 +828,8 @@ void DomDownToolPreview::TianDiTuMultidateWebViewSession::dispatchFetchRequest(
         return;
     }
 
-    writeSearchTrace("TianDiTuWebView", "fetch_dispatch_queued",
-                     fmt::format("id={}", requestId));
+    writeSearchDebugTrace("TianDiTuWebView", "fetch_dispatch_queued",
+                          fmt::format("id={}", requestId));
 }
 
 void DomDownToolPreview::TianDiTuMultidateWebViewSession::extractSessionCookie(
@@ -1002,7 +1003,8 @@ std::string DomDownToolPreview::TianDiTuMultidateWebViewSession::handleFetchComp
         response.body = GetJsonString(*payload, "body");
     }
 
-    writeSearchTrace(
+    // 失败时调用方会带上状态和地址另记一条，这里只按 debug 级别记录。
+    writeSearchDebugTrace(
         "TianDiTuWebView", "fetch_complete",
         fmt::format("id={} status={} body_bytes={} content_type={} final_url={} error={}",
                     requestId, response.statusCode, response.body.size(),

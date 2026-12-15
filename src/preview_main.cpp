@@ -11,14 +11,33 @@
 
 #include "skui_win32_app.h"
 
+#include "AppLog.h"
 #include "preview/PreviewController.h"
 #include "preview/GuiStandardStreams.h"
 #include "preview/PreviewResourceIds.h"
-#include "preview/SearchTrace.h"
 
 namespace
 {
 std::wstring crashDumpDirectory;
+
+std::string pathToUtf8(const std::filesystem::path& path)
+{
+    const std::u8string value = path.u8string();
+    return std::string(reinterpret_cast<const char*>(value.data()), value.size());
+}
+
+void initializeApplicationLog(const std::filesystem::path& applicationRoot)
+{
+    const std::filesystem::path logPath = applicationRoot / "logs" / "DomDownToolPreview.log";
+    DownTool::AppLogOptions options;
+    options.SetFilePath(logPath);
+    std::string error;
+    // 日志文件打不开（例如程序目录只读）时照常运行，只是排查时没有记录。
+    DownTool::InitializeAppLog(options, error);
+    DownTool::GetLogger("App")->info("预览器启动，版本 {}，程序目录 {}",
+                                     DOMDOWNTOOL_PREVIEW_VERSION_UTF8,
+                                     pathToUtf8(applicationRoot));
+}
 
 void setPreviewWindowIcons(HWND window, HINSTANCE instance)
 {
@@ -149,17 +168,18 @@ LONG WINAPI writeUnhandledExceptionDump(EXCEPTION_POINTERS* exceptionPointers)
     return EXCEPTION_EXECUTE_HANDLER;
 }
 
-void configureCrashDumpWriter(const std::filesystem::path& dumpDirectory)
+bool configureCrashDumpWriter(const std::filesystem::path& dumpDirectory)
 {
     std::error_code directoryError;
     std::filesystem::create_directories(dumpDirectory, directoryError);
     if (directoryError)
     {
-        return;
+        return false;
     }
 
     crashDumpDirectory = dumpDirectory.wstring();
     SetUnhandledExceptionFilter(writeUnhandledExceptionDump);
+    return true;
 }
 } // namespace
 
@@ -178,25 +198,30 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
         MessageBoxW(nullptr, L"无法确定程序运行目录。", L"DomDownTool", MB_OK | MB_ICONERROR);
         return EXIT_FAILURE;
     }
-    configureCrashDumpWriter(applicationRoot / "cache" / "crash-dumps");
+    initializeApplicationLog(applicationRoot);
+    const auto appLogger = DownTool::GetLogger("App");
+
+    const std::filesystem::path dumpDirectory = applicationRoot / "cache" / "crash-dumps";
+    if (!configureCrashDumpWriter(dumpDirectory))
+    {
+        appLogger->warn("无法创建崩溃转储目录，程序崩溃时不会生成转储文件：{}",
+                        pathToUtf8(dumpDirectory));
+    }
 
     std::error_code pathError;
     std::filesystem::current_path(applicationRoot, pathError);
     if (pathError)
     {
+        appLogger->error("无法切换到程序目录，错误码 {}", pathError.value());
         MessageBoxW(nullptr, L"无法确定程序运行目录。", L"DomDownTool", MB_OK | MB_ICONERROR);
         return EXIT_FAILURE;
     }
-
-    DomDownToolPreview::initializeSearchTrace(applicationRoot / "logs" /
-                                              "amap-search.log");
-    DomDownToolPreview::writeSearchTrace("App", "preview_starting");
 
     const std::optional<std::string> embeddedDocument =
         loadEmbeddedPreviewDocument(instance);
     if (!embeddedDocument.has_value())
     {
-        DomDownToolPreview::writeSearchTrace("App", "embedded_preview_document_missing");
+        appLogger->error("找不到内嵌的界面文档");
         MessageBoxW(nullptr, L"Failed to load the embedded preview UI.", L"DomDownTool",
                     MB_OK | MB_ICONERROR);
         return EXIT_FAILURE;
@@ -208,12 +233,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
     options.logicalWidth = 1440;
     options.logicalHeight = 900;
     options.clearColor = RGB(31, 34, 33);
-    options.onRuntimeReady = [&controller, &embeddedDocument](skui::Runtime& runtime)
+    options.onRuntimeReady = [&controller, &embeddedDocument, &appLogger](skui::Runtime& runtime)
     {
         if (!runtime.loadDocumentFromString(*embeddedDocument))
         {
-            DomDownToolPreview::writeSearchTrace(
-                "App", "embedded_preview_document_load_failed", runtime.lastError());
+            appLogger->error("内嵌界面文档解析失败：{}", runtime.lastError());
             throw std::runtime_error("Failed to parse the embedded preview UI.");
         }
         controller.attachRuntime(runtime);
@@ -237,11 +261,14 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
     {
         skui::win32::Dx12WindowApp application(std::move(options));
         application.setFrameRateLimit(120.);
-        return application.run(instance, showCommand);
+        const int exitCode = application.run(instance, showCommand);
+        // 日志最后没有这一行，说明程序是崩溃或被强制结束的。
+        appLogger->info("预览器退出，返回码 {}", exitCode);
+        return exitCode;
     }
     catch (const std::exception& exception)
     {
-        DomDownToolPreview::writeSearchTrace("App", "preview_startup_failed", exception.what());
+        appLogger->error("预览界面异常退出：{}", exception.what());
         MessageBoxW(nullptr, L"Failed to start the embedded preview UI.", L"DomDownTool",
                     MB_OK | MB_ICONERROR);
         return EXIT_FAILURE;

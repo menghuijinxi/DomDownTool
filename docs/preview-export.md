@@ -370,6 +370,45 @@ FBX 预览会加载任务输出目录下的全部 FBX；每块单独导出的底
 无法还原。重新下载的临时目录会跳过。
 替换损坏的总索引前，程序会在同一目录留下 `导出任务.json.corrupt-*` 原件副本。
 
+## 日志与排查
+
+预览器把运行日志写到程序目录的 `logs\DomDownToolPreview.log`，重启后接着追加。单个文件超过
+10 MB 时滚动为 `DomDownToolPreview.1.log`，依次后移，最多保留 4 份历史。日志文件打不开
+（例如程序目录只读）时程序照常运行，只是没有记录。
+
+每行依次是时间、级别、线程号、模块和内容，例如：
+
+```text
+[2026-12-14 10:21:33.512] [warning] [18244] [Download] 下载瓦片：z18 (215837, 99422) 请求失败：HTTP 403，地址：https://t3.tianditu.gov.cn/...&tk=***
+```
+
+| 模块 | 记录内容 |
+| --- | --- |
+| `App` | 启动版本、程序目录、正常退出时的返回码 |
+| `Export` | 任务排队、开始、阶段切换、完成、失败原因、取消，以及上次中断的任务 |
+| `Download` | 下载范围、缓存检测结果、失败的请求（状态码或网络错误、瓦片、地址）、重试轮次、失败统计 |
+| `PostProcess`、`Fbx` | XYZ 金字塔、合并大图和底板 FBX 的失败原因 |
+| `Gis`、`Dem`、`Wayback` | 高德、腾讯、百度 GIS，Copernicus 高程和 Esri Wayback 目录的请求失败 |
+| `PreviewTile` | 预览瓦片连续失败到上限、不再自动重试 |
+| `WebView`、`PlaceSearch`、`TianDiTuWebView`、`Controller`、`GIS` | 地名搜索、天地图多时相登录、界面操作和 GIS 叠加层的跟踪记录 |
+
+排查下载失败：
+
+1. 先看任务页的错误信息。瓦片重试耗尽时，错误末尾带“请求失败统计”。例如 `HTTP 403 ×120`
+   多为图源拒绝访问或 key 失效；`Timeout was reached (curl 28)` 多为网络或代理问题。
+2. 在日志里按任务 ID 找 `[Export]` 行，确认任务停在哪个阶段，再看同一时段的 `[Download]` 警告。
+   每次下载最多逐条记录 100 条瓦片问题，其余只计数，下载结束时写一行汇总。
+3. 日志最后一行不是“预览器退出”，说明程序崩溃或被强制结束；崩溃转储在 `cache\crash-dumps`。
+
+日志不记录 Cookie 和请求头的值；URL 里的 `tk`、`key`、`ak`、`token` 等参数写入前换成 `***`。
+
+默认只写 info 及以上级别。需要更详细的记录时，启动前设置环境变量 `SPDLOG_LEVEL`：
+`debug` 打开全部调试记录，`PreviewTile=debug` 只记录每一次预览瓦片失败，
+`TianDiTuWebView=debug` 记录天地图多时相逐瓦片的请求。
+
+命令行工具 `DomDownTool.exe`、`AmapGisDownload.exe`、`SceneSatellite.exe` 不写日志文件，
+警告和错误照常打印到控制台。
+
 ## 常见使用方式
 
 只导出当前预览范围的 GIS 水体大图：

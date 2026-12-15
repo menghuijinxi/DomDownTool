@@ -74,3 +74,6 @@
 - 快速检查清单：GUI 程序出现 `bad file descriptor` 时，不要先假设产物文件写坏；
   先核对异常库的完整文本、可执行文件子系统、标准流是否有效，以及日志函数是否会
   抛异常。后台任务的诊断输出不应成为业务失败条件。
+- 后续（2026-12-14）：重定向到 `NUL` 后，下载失败等诊断输出在 GUI 里看不到。现在警告和错误
+  改由 spdlog 写入 `logs/DomDownToolPreview.log`，进度和耗时仍用 `fmt::print`。日志调用不会抛异常，
+  见 `third-party-libraries.md` 的“spdlog 程序日志”。

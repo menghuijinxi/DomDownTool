@@ -205,8 +205,9 @@ profile 持久化，不同 EXE 的验证结果不会自动共享。人工完成�
 - 取消新请求、关闭验证窗口和退出程序都会唤醒等待线程，避免后台搜索阻塞析构。
 - 非验证状态下的页面请求有原生超时；不能只依赖页面 JavaScript 回调，否则脚本注入失败时
   搜索界面会永久停留在加载状态。
-- 搜索链路日志写入运行目录的 `logs/amap-search.log`，每次启动会清空；日志不记录 Cookie
-  和响应正文。
+- 搜索链路日志写入运行目录的 `logs/DomDownToolPreview.log`（2026-12-14 之前是每次启动清空的
+  `logs/amap-search.log`，见本文“spdlog 程序日志”）；日志不记录 Cookie 和响应正文，
+  URL 里的 key 写入前会打码。
 
 ### 验证方式
 
@@ -261,8 +262,10 @@ profile 持久化，不同 EXE 的验证结果不会自动共享。人工完成�
 早期实现误把 `/api/multidate/basic/list` 当作年份源，并且只把 `GetRegion` 当普通文本读取，
 因此即使页面已登录，也会得到空列表或乱码。
 缺少有效网页登录态时，多时相接口仍可能跳转到 OAuth 登录页；排查时不能把登录页、解析失败和真实空列表折叠成同一种状态。
-排查时应查看运行目录 `logs/amap-search.log` 中的 `TianDiTuWebView` 和
+排查时应查看运行目录 `logs/DomDownToolPreview.log` 中的 `TianDiTuWebView` 和
 `tianditu_timeline_response` 记录，确认状态码、最终 URL、响应字节数和错误信息，日志不要记录 Cookie。
+逐瓦片的 `fetch_dispatch_*` 和 `fetch_complete` 只按 debug 级别记录，需要时设置环境变量
+`SPDLOG_LEVEL=TianDiTuWebView=debug`；瓦片失败另有 info 级别的 `tianditu_tile_fetch_failed`。
 
 ### 最终解决方案
 
@@ -570,3 +573,54 @@ Shapelib 自身不负责坐标转换或投影文件生成。
 异步删除、多文件移除以及窄窗口和高 DPI 布局。
 排查错位先看 `VectorCoordinateWgs84` 和要素坐标标记；排查建筑比例先检查高度字段单位，
 不要调整全局楼层高度来抵消错误。
+
+## spdlog 程序日志（2026-12-14）
+
+### 选型与约束
+
+预览器是 Windows GUI 程序，标准输出重定向到 `NUL`（见 `crash-and-exception.md` 的
+“Windows GUI 任务被标准输出异常误判为失败”）。下载核心逐条打印的 curl/HTTP 失败原因因此在界面里
+全部丢失，任务页只剩“仍有 N 个瓦片不可用”。地名搜索跟踪写在每次启动清空的
+`logs/amap-search.log`，崩溃重启后看不到上一次的记录。为此引入 spdlog，统一写入
+`logs/DomDownToolPreview.log`：按 10 MB 滚动，保留 4 份历史，启动时追加不清空。
+接口在 `include/AppLog.h`：`InitializeAppLog`、`GetLogger(模块名)`、`MaskUrlSecrets`。
+
+- 版本跟随 vcpkg baseline（1.17.0）。覆盖端口 `cmake/vcpkg-overlays/spdlog` 只改一处：Windows 下固定
+  打开 `SPDLOG_WCHAR_FILENAMES`。程序目录常含中文，窄字符文件名按 ANSI 代码页打开，UTF-8 路径
+  打不开日志文件；上游只允许在 triplet 里打开该选项，而改 triplet 会让全部依赖重新编译。
+  升级 baseline 时要对照上游 `ports/spdlog` 同步这个端口，`port-version` 取上游加一。
+- vcpkg 的 spdlog 链接编译版 fmt（`SPDLOG_FMT_EXTERNAL`）。项目原来链接 `fmt::fmt-header-only`；
+  同一程序混用两种构建方式，同名函数会既有内联定义又有库内定义，因此全项目改用 `fmt::fmt`。
+- 许可证和 polyclipping、shapelib 一起复制到各程序输出目录的 `licenses/spdlog/copyright`。
+
+### 接入要点
+
+- `spdlog::initialize_logger` 注册日志器时会把全局格式写进它的全部输出目标，`dist_sink` 还会继续
+  下发给子目标。文件和控制台需要不同格式，所以两者都包在 `FixedPatternSink` 里，忽略
+  `set_pattern` 和 `set_formatter`。
+- 全部模块共用一个 `dist_sink_mt`。重新初始化只替换其中的输出目标，已经创建并缓存的日志器不用重建。
+- Windows 默认换行是 `\r\n`。文件按二进制写入，格式器显式使用 `\n`；控制台经 C 运行库文本模式
+  输出时会自动转换。
+- 两个线程第一次同时取同一个模块时，注册第二个同名日志器会抛异常；`GetLogger` 加锁后先查
+  `spdlog::get`。
+- info 及以上逐条写盘（`flush_on(info)`），崩溃前的最后几行也能留在文件里。逐瓦片的成功记录和
+  预览瓦片的每次失败只按 debug 记录，默认不写盘；需要时用环境变量 `SPDLOG_LEVEL` 打开，
+  例如 `PreviewTile=debug`。
+- 日志调用不会抛异常：输出目标抛出的异常由 spdlog 捕获，交给错误处理函数。日志文件打不开时
+  `InitializeAppLog` 返回 false，程序照常运行。
+- 命令行工具只装控制台输出目标，级别为 warn，不写文件。每条先换行，避免接在 `\r下载进度` 后面，
+  下载核心的警告和错误仍按原样显示在控制台。
+- 不记录 Cookie 和请求头的值。URL 查询参数里的 `tk`、`key`、`ak`、`token`、`access_token`、
+  `apikey` 由 `MaskUrlSecrets` 换成 `***`，夹在一段说明里的 URL 也能识别；`writeSearchTrace`
+  对详情统一打码。
+- `std::error_code::message()` 在中文系统上是本机代码页文本，写进 UTF-8 日志会乱码，新增日志只记错误码。
+- 大范围失败时每个瓦片都会出错。`DownToolBase` 每次下载最多逐条记录 100 条瓦片级问题，其余只计数，
+  结束时写一行汇总；请求失败按 curl 错误或 HTTP 状态归类，重试耗尽时附加到任务错误末尾。
+
+### 验证方式
+
+- `AppLogTest` 覆盖中文路径、级别过滤、重新初始化后追加、按大小滚动、文件打不开不抛异常、
+  URL 打码、`writeSearchTrace` 的模块名和打码，以及控制台只输出警告。
+- `DownloadFailureLogTest` 用本机 HTTP 服务返回 503。一次失败后重试成功时，要求日志含瓦片、
+  状态码和打码后的地址，结束时写出失败统计；30 个瓦片持续失败时，要求逐条日志正好 100 条、
+  写出超出条数的汇总，任务错误带 `HTTP 503 ×120`。

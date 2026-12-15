@@ -20,6 +20,8 @@
 #include "include/core/SkData.h"
 #include "include/core/SkImageInfo.h"
 
+#include "AppLog.h"
+#include "fmt/format.h"
 #include "preview/SkiaImageCodecs.h"
 
 namespace
@@ -283,6 +285,25 @@ DomDownToolPreview::TilePersistentFailureState recordRequestFailed(
     }
     return state;
 }
+
+// 失败会每 5 秒重试，逐次记录只用 debug 级别；连续失败到上限、不再自动重试时记一条警告，
+// 默认级别下每个瓦片只出现这一次。
+void logTileFailure(const DomDownToolPreview::TileDownloadJob& job,
+                    const DomDownToolPreview::TilePersistentFailureState& state,
+                    const std::string& reason)
+{
+    const bool reachedLimit = state.attempts == DomDownToolPreview::kPreviewTileFailureAttemptLimit;
+    const spdlog::level::level_enum level =
+        reachedLimit ? spdlog::level::warn : spdlog::level::debug;
+    const std::shared_ptr<spdlog::logger> logger = DownTool::GetLogger("PreviewTile");
+    if (!logger->should_log(level))
+    {
+        return;
+    }
+    logger->log(level, "预览瓦片 z{} ({}, {}) 第 {} 次下载失败{}：{}，地址：{}", job.tile.Zoom,
+                job.tile.X, job.tile.Y, state.attempts, reachedLimit ? "，不再自动重试" : "",
+                reason.empty() ? "未知原因" : reason, DownTool::MaskUrlSecrets(job.request.url));
+}
 } // namespace
 
 DomDownToolPreview::TileDownloadQueue::TileDownloadQueue(
@@ -516,8 +537,9 @@ void DomDownToolPreview::TileDownloadQueue::ClearPersistentFailureStatesUnder(
     }
 }
 
-bool DomDownToolPreview::TileDownloadQueue::download(
-    const TileDownloadJob& job, const std::atomic_bool& cancellationRequested) const
+bool DomDownToolPreview::TileDownloadQueue::download(const TileDownloadJob& job,
+                                                   const std::atomic_bool& cancellationRequested,
+                                                   std::string& failureReason) const
 {
     if (cancellationRequested.load())
     {
@@ -527,6 +549,7 @@ bool DomDownToolPreview::TileDownloadQueue::download(
     std::filesystem::create_directories(job.destination.parent_path(), error);
     if (error)
     {
+        failureReason = fmt::format("无法创建缓存目录（错误码 {}）", error.value());
         return false;
     }
 
@@ -538,6 +561,7 @@ bool DomDownToolPreview::TileDownloadQueue::download(
     {
         if (!job.customDownloader(job.request, partialPath))
         {
+            failureReason = "图源专用下载失败";
             return false;
         }
     }
@@ -546,12 +570,14 @@ bool DomDownToolPreview::TileDownloadQueue::download(
         std::ofstream partialFile(partialPath, std::ios::binary | std::ios::trunc);
         if (!partialFile.is_open())
         {
+            failureReason = "无法写入临时文件";
             return false;
         }
 
         CURL* easy = curl_easy_init();
         if (!easy)
         {
+            failureReason = "无法创建网络请求";
             return false;
         }
         const auto easyCleanup = [](CURL* handle) { curl_easy_cleanup(handle); };
@@ -564,6 +590,7 @@ bool DomDownToolPreview::TileDownloadQueue::download(
             if (!nextHeaders)
             {
                 cleanupCurlHeaders(rawHeaders);
+                failureReason = "无法创建请求头";
                 return false;
             }
             rawHeaders = nextHeaders;
@@ -603,6 +630,9 @@ bool DomDownToolPreview::TileDownloadQueue::download(
             (responseCode < 200 || responseCode >= 300);
         if (result != CURLE_OK || httpStatusFailed)
         {
+            failureReason = result != CURLE_OK
+                ? fmt::format("{} (curl {})", curl_easy_strerror(result), static_cast<int>(result))
+                : fmt::format("HTTP {}", responseCode);
             return false;
         }
     }
@@ -616,6 +646,7 @@ bool DomDownToolPreview::TileDownloadQueue::download(
     {
         if (!writeTransparentPng(partialPath) || !validateImage(partialPath))
         {
+            failureReason = "无法写入透明占位图";
             return false;
         }
         wroteTransparentPlaceholder = true;
@@ -623,11 +654,17 @@ bool DomDownToolPreview::TileDownloadQueue::download(
     else if (job.source->IsTileDownloadUnavailable(partialPath, responseHeaders, job.tile) ||
              !validateImage(partialPath))
     {
+        failureReason = "返回的是不可用瓦片或无法解码的图片";
         return false;
     }
 
-    if (cancellationRequested.load() || !replaceFileAtomically(partialPath, job.destination))
+    if (cancellationRequested.load())
     {
+        return false;
+    }
+    if (!replaceFileAtomically(partialPath, job.destination))
+    {
+        failureReason = "无法写入缓存文件";
         return false;
     }
 
@@ -732,7 +769,8 @@ void DomDownToolPreview::TileDownloadQueue::workerLoop()
             }
         }
 
-        const bool succeeded = download(job, *cancellationRequested);
+        std::string failureReason;
+        const bool succeeded = download(job, *cancellationRequested, failureReason);
         {
             const std::lock_guard lock(mutex_);
             activeRequests_.erase(job.destination);
@@ -742,6 +780,7 @@ void DomDownToolPreview::TileDownloadQueue::workerLoop()
                 ++failedTileCount_;
                 const TilePersistentFailureState failureState =
                     recordRequestFailed(job.destination);
+                logTileFailure(job, failureState, failureReason);
                 if (visiblePaths_.contains(job.destination) && !stopping_ &&
                     !failureState.exhausted)
                 {

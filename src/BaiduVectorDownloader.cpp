@@ -19,6 +19,7 @@
 #include "fmt/format.h"
 #include "openssl/evp.h"
 
+#include "AppLog.h"
 #include "BaiduDown.h"
 #include "BaiduVectorClassification.h"
 #include "BaiduVectorDecoder.h"
@@ -96,6 +97,11 @@ std::string Request(const AmapVectorDownloadOptions& options, const std::string&
     CheckCancellation(options);
     if (status != CURLE_OK)
     {
+        // 打开了 FAILONERROR，HTTP 错误码只能从这里取到。
+        long responseCode = 0;
+        curl_easy_getinfo(handle.get(), CURLINFO_RESPONSE_CODE, &responseCode);
+        GetLogger("Gis")->warn("百度 GIS 请求失败：{}，HTTP {}，地址：{}",
+                               curl_easy_strerror(status), responseCode, MaskUrlSecrets(url));
         throw std::runtime_error("百度 GIS 请求失败：" + std::string(curl_easy_strerror(status)));
     }
     return response;

@@ -98,8 +98,10 @@ class TileDownloadQueue
         bool succeeded = false;
     };
 
-    [[nodiscard]] bool download(
-        const TileDownloadJob& job, const std::atomic_bool& cancellationRequested) const;
+    // 失败且不是取消时，failureReason 写入原因，用于日志。
+    [[nodiscard]] bool download(const TileDownloadJob& job,
+                                const std::atomic_bool& cancellationRequested,
+                                std::string& failureReason) const;
 
     [[nodiscard]] static bool validateImage(const std::filesystem::path& path);
 

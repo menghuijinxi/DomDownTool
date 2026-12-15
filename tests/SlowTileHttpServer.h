@@ -173,8 +173,12 @@ class SlowTileHttpServer
                     std::string_view(request, received).find("GET /retry-partial") == 0;
                 const bool httpError =
                     std::string_view(request, received).find("GET /retry-http-error") == 0;
+                // 每次都返回 503，用于验证重试耗尽后的失败统计。
+                const bool alwaysHttpError =
+                    std::string_view(request, received).find("GET /always-http-error") == 0;
                 const bool truncate = partial && partialRequests_.fetch_add(1) == 0;
-                const bool reject = httpError && httpErrorRequests_.fetch_add(1) == 0;
+                const bool reject =
+                    (httpError && httpErrorRequests_.fetch_add(1) == 0) || alwaysHttpError;
                 const std::string status = reject ? "503 Service Unavailable" : "200 OK";
                 const std::string header =
                     "HTTP/1.1 " + status +

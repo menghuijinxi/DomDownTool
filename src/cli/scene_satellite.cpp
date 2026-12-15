@@ -1,3 +1,4 @@
+#include "AppLog.h"
 #include "RasterDownloader.h"
 #include "TianDiTuMultidateDown.h"
 #include "scene_layers.h"
@@ -395,6 +396,11 @@ int wmain(int argc, wchar_t **argv)
 int main(int argc, char **argv)
 #endif
 {
+    // 下载器的警告和错误写在日志里；命令行不写日志文件，仍然打印到控制台。
+    AppLogOptions log_options;
+    log_options.SetConsoleWarnings(true);
+    std::string log_error;
+    InitializeAppLog(log_options, log_error);
     try
     {
         std::vector<std::string> args;

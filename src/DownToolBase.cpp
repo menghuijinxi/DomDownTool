@@ -1,4 +1,5 @@
 ﻿#include "DownToolBase.h"
+#include "AppLog.h"
 #include "FbxTerrainTriangulator.h"
 #include "FbxTerrainRegionClipper.h"
 
@@ -62,6 +63,10 @@ namespace
 	constexpr long TileRequestTimeoutSeconds = 20;
 	constexpr long TileConnectTimeoutSeconds = 10;
     constexpr uint32_t kMaximumDownloadRetryRounds = 3;
+    // 每次下载最多逐条记录的瓦片级问题数；大范围失败时其余只计数，结束时汇总。
+    constexpr uint32_t kMaximumLoggedTileIssues = 100;
+    // 错误提示里最多列出的请求失败原因种类。
+    constexpr size_t kMaximumSummarizedFailureReasons = 5;
     constexpr uint32_t kMaximumFbxTerrainGridSize = 1024;
 	constexpr double kMinimumFbxTerrainGeometricErrorMeters = 1.;
     constexpr double kMaximumSphereSampleStepMeters = 1000.;
@@ -782,6 +787,35 @@ namespace
 		fileStream.write(
 			static_cast<const char*>(data), static_cast<std::streamsize>(dataSize));
 		return fileStream.good();
+	}
+
+	// 日志器按模块缓存，下载循环里记录时不必每次查全局注册表。
+	spdlog::logger& DownloadLog()
+	{
+		static const std::shared_ptr<spdlog::logger> logger = DownTool::GetLogger("Download");
+		return *logger;
+	}
+
+	spdlog::logger& PostProcessLog()
+	{
+		static const std::shared_ptr<spdlog::logger> logger = DownTool::GetLogger("PostProcess");
+		return *logger;
+	}
+
+	spdlog::logger& FbxLog()
+	{
+		static const std::shared_ptr<spdlog::logger> logger = DownTool::GetLogger("Fbx");
+		return *logger;
+	}
+
+	// 请求失败按 curl 错误或 HTTP 状态归类，逐条日志和结束时的汇总共用同一写法。
+	std::string DescribeRequestFailure(CURLcode result, long responseCode)
+	{
+		if (result != CURLE_OK)
+		{
+			return fmt::format("{} (curl {})", curl_easy_strerror(result), static_cast<int>(result));
+		}
+		return fmt::format("HTTP {}", responseCode);
 	}
 
 	std::string PathToUtf8String(const std::filesystem::path& path)
@@ -1600,7 +1634,7 @@ namespace
             (fullWidthMeters / fullGridWidth > kMaximumSphereSampleStepMeters ||
              fullHeightMeters / fullGridHeight > kMaximumSphereSampleStepMeters))
         {
-            fmt::print("FBX 球面块范围超过采样网格能力，请提高导出层级或减小贴图块尺寸。\n");
+            FbxLog().error("FBX 球面块范围超过采样网格能力，请提高导出层级或减小贴图块尺寸。");
             return std::nullopt;
         }
         plan.gridWidth = std::max(
@@ -2488,13 +2522,13 @@ namespace
 		const aiExportDataBlob* blob = exporter.ExportToBlob(&scene, "fbx");
 		if (!blob || !blob->data || blob->size == 0)
 		{
-			fmt::print("FBX 导出失败：{}\n", exporter.GetErrorString());
+			FbxLog().error("FBX 导出失败：{}", exporter.GetErrorString());
 			return false;
 		}
 
 		if (!WriteBinaryFile(fbxPath, blob->data, blob->size))
 		{
-			fmt::print("FBX 文件写入失败：{}\n", PathToUtf8String(fbxPath));
+			FbxLog().error("FBX 文件写入失败：{}", PathToUtf8String(fbxPath));
 			return false;
 		}
 
@@ -2760,9 +2794,10 @@ void DownTool::DownToolBase::WaitDown()
 {
 	// 1. 执行 I/O 操作（关键！）
 	int still_running = 1;
-	if (curl_multi_perform(curlMulti, &still_running) != CURLM_OK)
+	const CURLMcode performResult = curl_multi_perform(curlMulti, &still_running);
+	if (performResult != CURLM_OK)
 	{
-		fmt::print("CURL multi perform error\n");
+		DownloadLog().error("CURL multi perform error: {}", curl_multi_strerror(performResult));
 		return;
 	}
 
@@ -2808,22 +2843,23 @@ void DownTool::DownToolBase::WaitDown()
 				hasContext = true;
 			}
 
-			// 可选：检查结果
-            if (requestResult != CURLE_OK)
+            if (!requestSucceeded)
             {
-				if (hasContext)
-				{
-                    fmt::print("\nRequest failed: {}, url: {}\n", curl_easy_strerror(requestResult),
-                               url);
+                const std::string reason = DescribeRequestFailure(requestResult, responseCode);
+                ++requestFailureCounts_[reason];
+                if (ShouldLogTileIssue())
+                {
+                    if (hasContext)
+                    {
+                        DownloadLog().warn("{}：z{} ({}, {}) 请求失败：{}，地址：{}",
+                                           downloadStage_, tile.Zoom, tile.X, tile.Y, reason,
+                                           DownTool::MaskUrlSecrets(url));
+                    }
+                    else
+                    {
+                        DownloadLog().warn("{}：请求失败：{}", downloadStage_, reason);
+                    }
                 }
-				else
-				{
-                    fmt::print("\nRequest failed: {}\n", curl_easy_strerror(requestResult));
-                }
-			}
-            else if (!requestSucceeded)
-            {
-                fmt::print("\nHTTP request failed: {}, url: {}\n", responseCode, url);
             }
             // 清理 easy handle（重要！）
 			curl_multi_remove_handle(curlMulti, easy);
@@ -2852,9 +2888,9 @@ void DownTool::DownToolBase::WaitDown()
                     (responseHeaderUnavailable || IsUnavailableTileFile(tilePath, tile)))
                 {
 					RemoveFileIfExists(tilePath);
-					if (!RepairTileFromLowerZoom(tile, tilePath))
+					if (!RepairTileFromLowerZoom(tile, tilePath) && ShouldLogTileIssue())
 					{
-						fmt::print("\n无法从低级别瓦片修复占位图: {}\n", PathToUtf8String(tilePath));
+						DownloadLog().warn("无法从低级别瓦片修复占位图: {}", PathToUtf8String(tilePath));
 					}
 				}
 
@@ -2876,16 +2912,19 @@ void DownTool::DownToolBase::WaitDown()
 					continue;
 				}
 
-				fmt::print("\n无法完整批量生成高级别修复瓦片: {}\n", PathToUtf8String(tilePath));
+				if (ShouldLogTileIssue())
+				{
+					DownloadLog().warn("无法完整批量生成高级别修复瓦片: {}", PathToUtf8String(tilePath));
+				}
 			}
 
 			if (tile.Zoom > GetMinFallbackZoom() && repairTargetZoom > tile.Zoom)
 			{
 				const Tile retryTile = GetFirstChildTile(tile, repairTargetZoom);
 				if (!RepairTileFromLowerZoom(
-					retryTile, GetTileFilePath(retryTile), tile.Zoom - 1))
+					retryTile, GetTileFilePath(retryTile), tile.Zoom - 1) && ShouldLogTileIssue())
 				{
-					fmt::print("\n无法继续降级修复占位图: {}\n", PathToUtf8String(tilePath));
+					DownloadLog().warn("无法继续降级修复占位图: {}", PathToUtf8String(tilePath));
 				}
 			}
 		}
@@ -2904,7 +2943,7 @@ void DownTool::DownToolBase::WaitDown()
 		CURLMcode  mc = curl_multi_wait(curlMulti, nullptr, 0, 100, nullptr);
 		if (mc != CURLM_OK)
 		{
-			fmt::print("curl_multi_wait failed: {}\n", curl_multi_strerror(mc));
+			DownloadLog().error("curl_multi_wait failed: {}", curl_multi_strerror(mc));
 		}
 	}
 }
@@ -2947,13 +2986,15 @@ void DownTool::DownToolBase::StartDown()
 {
 	if (bDowning)
 	{
-		fmt::print("下载中...无法重复进行下载");
+		DownloadLog().warn("下载中...无法重复进行下载");
 		return;
 	}
 
 	bStop = false;
     downloadStage_ = "下载瓦片";
     downloadError_.clear();
+    requestFailureCounts_.clear();
+    tileIssueCount_ = 0;
     corruptTileFilesDetected_ = false;
     if (IsStopRequested())
 	{
@@ -2988,6 +3029,10 @@ void DownTool::DownToolBase::StartDown()
     fmt::print("下载范围：\n左上角经纬度：({}, {})\n右下角经纬度：({}, {})\n左上角瓦片坐标：({}, {})\n右下角瓦片坐标：({}, {})\n缓存路径：{}\n总下载切片数量预估：{}\n",
 		MinLonLat.lon, MaxLonLat.lat, MaxLonLat.lon, MinLonLat.lat,
 		MinTile.X, MinTile.Y, MaxTile.X, MaxTile.Y, CachePath, TotalDownCount);
+    DownloadLog().info(
+        "开始下载 z{}：经纬度 ({}, {}) - ({}, {})，瓦片 ({}, {}) - ({}, {})，共 {} 个，缓存 {}",
+        GetZoom(), MinLonLat.lon, MaxLonLat.lat, MaxLonLat.lon, MinLonLat.lat, MinTile.X,
+        MinTile.Y, MaxTile.X, MaxTile.Y, TotalDownCount, CachePath);
 
 	const std::vector<Tile> pendingTiles =
 		ScanCacheAndCollectPendingTiles(
@@ -3003,6 +3048,7 @@ void DownTool::DownToolBase::StartDown()
 				targetTiles, "下载后缓存检测", false, true);
 	}
     RetryFailedTiles(failedTiles);
+    const std::string failureSummary = FormatRequestFailureSummary();
     if (!IsStopRequested() && !failedTiles.empty())
     {
         const Tile& first = failedTiles.front();
@@ -3010,9 +3056,29 @@ void DownTool::DownToolBase::StartDown()
             "瓦片下载失败：已重试 {} 轮，仍有 {} 个瓦片不可用；首个 z{} ({}, {})，缓存：{}",
             kMaximumDownloadRetryRounds, failedTiles.size(), first.Zoom, first.X, first.Y,
             PathToUtf8String(GetTileFilePath(first)));
-        fmt::print("{}\n", downloadError_);
+        // 附上失败原因统计，任务页上就能看出是被拒绝、超时还是服务端出错。
+        if (!failureSummary.empty())
+        {
+            downloadError_ += "；请求失败统计：" + failureSummary;
+        }
+        DownloadLog().error("{}", downloadError_);
         DowningCount = static_cast<int32_t>(targetTiles.size() - failedTiles.size());
         ReportProgress("下载失败", GetDowningCount(), TotalDownCount, failedTiles.size());
+    }
+    else if (IsStopRequested())
+    {
+        DownloadLog().info("下载已停止");
+    }
+    else
+    {
+        DownloadLog().info("瓦片下载完成，共 {} 个{}", TotalDownCount,
+                           failureSummary.empty() ? std::string()
+                                                  : "；期间请求失败统计：" + failureSummary);
+    }
+    if (tileIssueCount_ > kMaximumLoggedTileIssues)
+    {
+        DownloadLog().warn("本次下载另有 {} 条瓦片问题未逐条记录",
+                           tileIssueCount_ - kMaximumLoggedTileIssues);
     }
     if (!ReportCorruptTileFiles() && failedTiles.empty() && !IsStopRequested() &&
         (PostProcessEnabled || PostProcessMaxZoomOnlyEnabled || PostProcessMergedImageEnabled ||
@@ -3069,6 +3135,7 @@ void DownTool::DownToolBase::RetryFailedTiles(std::vector<Tile>& failedTiles)
         DowningCount = static_cast<int32_t>(TotalDownCount - failedTiles.size());
         downloadStage_ = fmt::format("等待重试下载瓦片 {}/{}", round, kMaximumDownloadRetryRounds);
         fmt::print("{}：剩余 {} 个，等待 {} 秒。\n", downloadStage_, failedTiles.size(), round);
+        DownloadLog().info("{}：剩余 {} 个", downloadStage_, failedTiles.size());
         ReportProgress(downloadStage_, GetDowningCount(), TotalDownCount, failedTiles.size());
         if (!WaitForDownloadRetry(round))
         {
@@ -3398,7 +3465,7 @@ std::vector<DownTool::Tile> DownTool::DownToolBase::ScanCacheAndCollectPendingTi
 		}
 		catch (const std::exception& exception)
 		{
-			fmt::print("\n{}: 创建缓存检测 worker 失败: {}\n",
+			DownloadLog().warn("{}: 创建缓存检测 worker 失败: {}",
 				phaseName, exception.what());
 			break;
 		}
@@ -3455,7 +3522,7 @@ std::vector<DownTool::Tile> DownTool::DownToolBase::ScanCacheAndCollectPendingTi
 	}
 	if (scanErrorCount.load(std::memory_order_relaxed) > 0)
 	{
-		fmt::print("{}: 缓存检测异常 {} 次，首个异常: {}\n",
+		DownloadLog().warn("{}: 缓存检测异常 {} 次，首个异常: {}",
 			phaseName,
 			scanErrorCount.load(std::memory_order_relaxed),
 			firstScanErrorMessage);
@@ -3507,6 +3574,9 @@ std::vector<DownTool::Tile> DownTool::DownToolBase::ScanCacheAndCollectPendingTi
 	}
 
 	fmt::print("{}完成：可用 {}，缺失 {}，占位图 {}，无效文件 {}，待处理 {}\n",
+		phaseName, readyCount, missingCount, unavailableCount, invalidCount,
+		pendingTiles.size());
+	DownloadLog().info("{}完成：可用 {}，缺失 {}，占位图 {}，无效文件 {}，待处理 {}",
 		phaseName, readyCount, missingCount, unavailableCount, invalidCount,
 		pendingTiles.size());
 	if (!issueSampleIndexes.empty())
@@ -3569,18 +3639,18 @@ void DownTool::DownToolBase::DownloadTile(int32_t x, int32_t y)
 	//如果文件存在，检测是不是一个有效的图片文件，如果是的话就跳过下载，如果不是的话就删除这个文件重新下载
 	std::error_code existsError;
 	const bool tileExists = std::filesystem::exists(nativePath, existsError);
-	if (existsError)
+	if (existsError && ShouldLogTileIssue())
 	{
-		fmt::print("\n检测缓存文件失败，将重新下载: {}\n", PathToUtf8String(nativePath));
+		DownloadLog().warn("检测缓存文件失败，将重新下载: {}", PathToUtf8String(nativePath));
 	}
 	if (tileExists)
 	{
 		if (IsUnavailableTileFile(nativePath, tile))
 		{
 			RemoveFileIfExists(nativePath);
-			if (!RepairTileFromLowerZoom(tile, nativePath))
+			if (!RepairTileFromLowerZoom(tile, nativePath) && ShouldLogTileIssue())
 			{
-				fmt::print("\n无法从低级别瓦片修复占位图: {}\n", PathToUtf8String(nativePath));
+				DownloadLog().warn("无法从低级别瓦片修复占位图: {}", PathToUtf8String(nativePath));
 			}
 
 			DowningCount++;
@@ -3684,6 +3754,12 @@ bool DownTool::DownToolBase::QueueTileDownload(
 	std::filesystem::create_directories(tilePath.parent_path(), createDirectoryError);
 	if (createDirectoryError)
 	{
+		if (ShouldLogTileIssue())
+		{
+			// 系统错误描述按本机代码页编码，写进 UTF-8 日志会乱码，只记错误码。
+			DownloadLog().warn("无法创建缓存目录（错误码 {}），切片将会被跳过：{}",
+				createDirectoryError.value(), PathToUtf8String(tilePath.parent_path()));
+		}
 		return false;
 	}
 
@@ -3691,7 +3767,11 @@ bool DownTool::DownToolBase::QueueTileDownload(
 	multiHandle.fileStream.open(tilePath, std::ios::binary);
 	if (!multiHandle.fileStream.is_open())
 	{
-		fmt::print("无法打开文件进行写入，切片将会被跳过，解决文件占用问题后再重新下载一遍即可修复：{}\n", PathToUtf8String(tilePath));
+		if (ShouldLogTileIssue())
+		{
+			DownloadLog().warn("无法打开文件进行写入，切片将会被跳过，解决文件占用问题后再重新下载一遍即可修复：{}",
+				PathToUtf8String(tilePath));
+		}
 		return false;
 	}
 	multiHandle.owner = this;
@@ -3703,7 +3783,10 @@ bool DownTool::DownToolBase::QueueTileDownload(
 	CURL* easy = curl_easy_init();
 	if (!easy)
 	{
-		fmt::print("无法初始化 CURL easy handle\n");
+		if (ShouldLogTileIssue())
+		{
+			DownloadLog().error("无法初始化 CURL easy handle");
+		}
 		return false;
 	}
 
@@ -3715,7 +3798,11 @@ bool DownTool::DownToolBase::QueueTileDownload(
 			multiHandle.requestHeaders, header.c_str());
 		if (!nextHeaders)
 		{
-			fmt::print("无法创建 CURL 请求头: {}\n", header);
+			if (ShouldLogTileIssue())
+			{
+				// 请求头可能带 Cookie，日志只记名称。
+				DownloadLog().error("无法创建 CURL 请求头: {}", header.substr(0, header.find(':')));
+			}
 			ReleaseCurlContext(easy, multiHandle);
 			return false;
 		}
@@ -3730,7 +3817,10 @@ bool DownTool::DownToolBase::QueueTileDownload(
 		CURLcode result = curl_easy_setopt(easy, CURLOPT_SHARE, share);
 		if (result != CURLE_OK)
 		{
-			fmt::print("设置 CURL 共享 DNS 失败: {}\n", curl_easy_strerror(result));
+			if (ShouldLogTileIssue())
+			{
+				DownloadLog().warn("设置 CURL 共享 DNS 失败: {}", curl_easy_strerror(result));
+			}
 		}
 	}
 	curl_easy_setopt(easy, CURLOPT_URL, url.c_str());
@@ -3753,7 +3843,10 @@ bool DownTool::DownToolBase::QueueTileDownload(
 	}
 	if (curl_multi_add_handle(curlMulti, easy) != CURLM_OK)
 	{
-		fmt::print("无法将 CURL easy handle 添加到 multi handle\n");
+		if (ShouldLogTileIssue())
+		{
+			DownloadLog().error("无法将 CURL easy handle 添加到 multi handle");
+		}
 		ReleaseCurlContext(easy, curlEasyHandles[easy]);
 		curlEasyHandles.erase(easy);
 		return false;
@@ -4034,11 +4127,41 @@ bool DownTool::DownToolBase::PrepareFbxDownloadRange()
     if (!clipper->Initialize({}, fbxExcludedPolygonsWgs84_, error,
                              [this] { return IsStopRequested(); }))
     {
-        fmt::print("底板下载范围准备失败：{}\n", error);
+        FbxLog().error("底板下载范围准备失败：{}", error);
         return false;
     }
     fbxDownloadClipper_ = std::move(clipper);
     return true;
+}
+
+bool DownTool::DownToolBase::ShouldLogTileIssue()
+{
+    ++tileIssueCount_;
+    return tileIssueCount_ <= kMaximumLoggedTileIssues;
+}
+
+std::string DownTool::DownToolBase::FormatRequestFailureSummary() const
+{
+    std::vector<std::pair<std::string, uint32_t>> reasons(
+        requestFailureCounts_.begin(), requestFailureCounts_.end());
+    std::stable_sort(reasons.begin(), reasons.end(),
+                     [](const auto& left, const auto& right)
+                     { return left.second > right.second; });
+    const size_t listedCount = std::min(reasons.size(), kMaximumSummarizedFailureReasons);
+    std::string summary;
+    for (size_t index = 0; index < listedCount; ++index)
+    {
+        if (!summary.empty())
+        {
+            summary += "，";
+        }
+        summary += fmt::format("{} ×{}", reasons[index].first, reasons[index].second);
+    }
+    if (reasons.size() > listedCount)
+    {
+        summary += fmt::format("，另有 {} 类", reasons.size() - listedCount);
+    }
+    return summary;
 }
 
 bool DownTool::DownToolBase::ReportCorruptTileFiles()
@@ -4050,7 +4173,7 @@ bool DownTool::DownToolBase::ReportCorruptTileFiles()
     }
     corruptTileFilesDetected_ = true;
     downloadError_ = downloadError_.empty() ? error : error + " " + downloadError_;
-    fmt::print("{}\n", error);
+    DownloadLog().error("{}", error);
     return true;
 }
 
@@ -4069,11 +4192,12 @@ void DownTool::DownToolBase::RunPostProcess()
 	}
 	if (targetTiles.empty())
 	{
-		fmt::print("后处理跳过：没有可处理的目标瓦片。\n");
+		PostProcessLog().warn("后处理跳过：没有可处理的目标瓦片。");
 		return;
 	}
 
 	fmt::print("开始瓦片后处理，输出目录：{}\n", PathToUtf8String(GetPostProcessRootPath()));
+	PostProcessLog().info("开始瓦片后处理，输出目录：{}", PathToUtf8String(GetPostProcessRootPath()));
     // 网格和贴图共用同一份分块布局。先完成几何验收，失败时跳过影像转换。
     FbxTileLayout fbxLayout;
     if (PostProcessFbxEnabled && !GenerateFbxMeshes(fbxLayout))
@@ -4115,13 +4239,13 @@ void DownTool::DownToolBase::RunPostProcess()
 			phaseStartTime = std::chrono::steady_clock::now();
 			if (!WritePostProcessMetadata())
 			{
-				fmt::print("后处理警告：元数据写入失败。\n");
+				PostProcessLog().warn("后处理警告：元数据写入失败。");
 			}
 			fmt::print("元数据写入耗时：{:.2f}s\n", SecondsSince(phaseStartTime));
 		}
 		else
 		{
-			fmt::print("后处理警告：最高层级瓦片生成不完整，跳过低层级和元数据生成。\n");
+			PostProcessLog().warn("后处理警告：最高层级瓦片生成不完整，跳过低层级和元数据生成。");
 		}
 	}
 
@@ -4131,7 +4255,7 @@ void DownTool::DownToolBase::RunPostProcess()
 		const bool postProcessTilesAvailable = PostProcessEnabled && maxZoomTilesReady;
 		if (!GeneratePostProcessMergedImage(postProcessTilesAvailable))
 		{
-			fmt::print("后处理警告：合并大图生成失败或不完整。\n");
+			PostProcessLog().warn("后处理警告：合并大图生成失败或不完整。");
 		}
         if (ReportCorruptTileFiles())
         {
@@ -4154,7 +4278,7 @@ void DownTool::DownToolBase::RunPostProcess()
             {
                 downloadError_ = maxZoomTilesReady ? "底板 FBX 贴图或清单写入失败。"
                                                    : "底板 FBX 所需的 XYZ 瓦片转换失败。";
-                fmt::print("{}\n", downloadError_);
+                FbxLog().error("{}", downloadError_);
             }
             return;
         }
@@ -4164,6 +4288,8 @@ void DownTool::DownToolBase::RunPostProcess()
 	if (!IsStopRequested())
 	{
 		fmt::print("瓦片后处理完成，总耗时：{:.2f}s\n",
+			SecondsSince(postProcessStartTime));
+		PostProcessLog().info("瓦片后处理完成，总耗时：{:.2f}s",
 			SecondsSince(postProcessStartTime));
 	}
 }
@@ -4224,6 +4350,11 @@ bool DownTool::DownToolBase::GeneratePostProcessMaxZoomTiles(
 		targetTiles.size(),
 		targetTiles.size(),
 		failedCount.load());
+	if (failedCount.load() != 0)
+	{
+		PostProcessLog().warn("最高层级后处理失败 {} 个，共 {} 个", failedCount.load(),
+			targetTiles.size());
+	}
 	return failedCount.load() == 0;
 }
 
@@ -4332,6 +4463,11 @@ bool DownTool::DownToolBase::GeneratePostProcessTilesAtZoom(
 		targetTiles.size(),
 		targetTiles.size(),
 		failedCount.load());
+	if (failedCount.load() != 0)
+	{
+		PostProcessLog().warn("{}失败 {} 个，共 {} 个", phaseName, failedCount.load(),
+			targetTiles.size());
+	}
 	return failedCount.load() == 0;
 }
 
@@ -4613,7 +4749,7 @@ bool DownTool::DownToolBase::GeneratePostProcessMergedImage(
 	if (targetMaxResolution == 0 ||
 		targetMaxResolution > static_cast<uint32_t>(std::numeric_limits<int>::max()))
 	{
-		fmt::print("合并大图失败：分辨率参数无效。\n");
+		PostProcessLog().error("合并大图失败：分辨率参数无效。");
 		return false;
 	}
 
@@ -4621,7 +4757,7 @@ bool DownTool::DownToolBase::GeneratePostProcessMergedImage(
 	const uint64_t yCount = TileRangeCount(MinTile.Y, MaxTile.Y);
 	if (xCount == 0 || yCount == 0)
 	{
-		fmt::print("合并大图失败：瓦片范围为空。\n");
+		PostProcessLog().error("合并大图失败：瓦片范围为空。");
 		return false;
 	}
 
@@ -4634,7 +4770,7 @@ bool DownTool::DownToolBase::GeneratePostProcessMergedImage(
 		outputSize.width > static_cast<uint32_t>(std::numeric_limits<int>::max()) ||
 		outputSize.height > static_cast<uint32_t>(std::numeric_limits<int>::max()))
 	{
-		fmt::print("合并大图失败：输出尺寸计算失败。\n");
+		PostProcessLog().error("合并大图失败：输出尺寸计算失败。");
 		return false;
 	}
 
@@ -4643,7 +4779,7 @@ bool DownTool::DownToolBase::GeneratePostProcessMergedImage(
 	BuildRequestedTilesAtZoom(sampleZoom, sampleTiles);
 	if (sampleTiles.empty())
 	{
-		fmt::print("合并大图失败：采样层级瓦片范围为空。\n");
+		PostProcessLog().error("合并大图失败：采样层级瓦片范围为空。");
 		return false;
 	}
 
@@ -4732,7 +4868,7 @@ bool DownTool::DownToolBase::GeneratePostProcessMergedImage(
 		sampleTileYCount >
 			static_cast<uint64_t>(std::numeric_limits<int>::max()) / TileSize)
 	{
-		fmt::print("合并大图失败：采样画布尺寸过大。\n");
+		PostProcessLog().error("合并大图失败：采样画布尺寸过大。");
 		return false;
 	}
 	const int sampleCanvasWidth = static_cast<int>(sampleTileXCount * TileSize);
@@ -4813,6 +4949,8 @@ bool DownTool::DownToolBase::GeneratePostProcessMergedImage(
 	fmt::print("大图像素合并耗时：{:.2f}s\n", SecondsSince(phaseStartTime));
 	if (failedCount.load() != 0)
 	{
+		PostProcessLog().warn("大图合并失败 {} 个瓦片，共 {} 个", failedCount.load(),
+			sampleTiles.size());
 		return false;
 	}
 
@@ -4835,7 +4973,7 @@ bool DownTool::DownToolBase::GeneratePostProcessMergedImage(
 		cropX0 + cropWidth > sampleCanvas.cols ||
 		cropY0 + cropHeight > sampleCanvas.rows)
 	{
-		fmt::print("合并大图失败：请求范围超出采样画布。\n");
+		PostProcessLog().error("合并大图失败：请求范围超出采样画布。");
 		return false;
 	}
 
@@ -4873,7 +5011,7 @@ bool DownTool::DownToolBase::GeneratePostProcessMergedImage(
 		}
 		catch (const cv::Exception& exception)
 		{
-			fmt::print("合并大图失败：采样画布缩放失败：{}\n", exception.what());
+			PostProcessLog().error("合并大图失败：采样画布缩放失败：{}", exception.what());
 			return false;
 		}
 	}
@@ -4890,6 +5028,7 @@ bool DownTool::DownToolBase::GeneratePostProcessMergedImage(
 	if (writeSuccess)
 	{
 		fmt::print("合并大图输出：{}\n", PathToUtf8String(outputPath));
+		PostProcessLog().info("合并大图输出：{}", PathToUtf8String(outputPath));
 	}
 	fmt::print("合并大图函数总耗时：{:.2f}s\n", SecondsSince(totalStartTime));
 	return writeSuccess;
@@ -4908,7 +5047,7 @@ bool DownTool::DownToolBase::GenerateFbxMeshes(FbxTileLayout& layout) const
     if (!regionClipper.Initialize(DownloadPolygonsWgs84, fbxExcludedPolygonsWgs84_,
                                  regionError, [this] { return IsStopRequested(); }))
     {
-        fmt::print("FBX 导出失败：{}\n", regionError);
+        FbxLog().error("FBX 导出失败：{}", regionError);
         return false;
     }
     std::vector<std::unique_ptr<FbxTerrainFlattenRegion>> flattenRegions;
@@ -4920,7 +5059,7 @@ bool DownTool::DownToolBase::GenerateFbxMeshes(FbxTileLayout& layout) const
             auto flattened = std::make_unique<FbxTerrainFlattenRegion>();
             if (!flattened->Initialize(region, regionError, [this] { return IsStopRequested(); }))
             {
-                fmt::print("FBX 平整区域初始化失败：{}\n", regionError);
+                FbxLog().error("FBX 平整区域初始化失败：{}", regionError);
                 return false;
             }
             flattenRegions.push_back(std::move(flattened));
@@ -4931,18 +5070,18 @@ bool DownTool::DownToolBase::GenerateFbxMeshes(FbxTileLayout& layout) const
     if (!flattenCoverage.Initialize(flattenPolygons, {}, regionError,
                                     [this] { return IsStopRequested(); }))
     {
-        fmt::print("FBX 平整区域初始化失败：{}\n", regionError);
+        FbxLog().error("FBX 平整区域初始化失败：{}", regionError);
         return false;
     }
     const std::string distanceError = fbxDistanceLod_.Validate();
     if (!distanceError.empty())
     {
-        fmt::print("FBX 导出失败：{}\n", distanceError);
+        FbxLog().error("FBX 导出失败：{}", distanceError);
         return false;
     }
     if (FbxTerrainHeightEnabled && FbxTerrainMaximumTriangles == 1)
     {
-        fmt::print("FBX 导出失败：每块三角面上限必须为 0（不限）或至少 2。\n");
+        FbxLog().error("FBX 导出失败：每块三角面上限必须为 0（不限）或至少 2。");
         return false;
     }
 	if (IsStopRequested())
@@ -4951,22 +5090,22 @@ bool DownTool::DownToolBase::GenerateFbxMeshes(FbxTileLayout& layout) const
 	}
 	if (FbxTerrainHeightEnabled && !FbxElevationSampler)
 	{
-		fmt::print("FBX 导出失败：已启用地形高度，但没有可用的高程采样器。\n");
+		FbxLog().error("FBX 导出失败：已启用地形高度，但没有可用的高程采样器。");
 		return false;
 	}
 
 	if (!IsPowerOfTwo(FbxTextureSize) || FbxTextureSize > 16384 ||
 		FbxTextureSize < TileSize || FbxTextureSize % TileSize != 0)
 	{
-		fmt::print(
-			"FBX 导出失败：贴图尺寸必须是 2 的次幂、不能超过 16384，且必须是瓦片尺寸的整数倍。\n");
+		FbxLog().error(
+			"FBX 导出失败：贴图尺寸必须是 2 的次幂、不能超过 16384，且必须是瓦片尺寸的整数倍。");
 		return false;
 	}
 
     const std::string textureFormat = NormalizeFbxTextureFormat(FbxTextureFormat);
     if (textureFormat != "png" && textureFormat != "jpg")
     {
-        fmt::print("FBX 导出失败：贴图格式只支持 png 或 jpg。\n");
+        FbxLog().error("FBX 导出失败：贴图格式只支持 png 或 jpg。");
         return false;
     }
     const std::string textureExtension = "." + textureFormat;
@@ -4977,7 +5116,7 @@ bool DownTool::DownToolBase::GenerateFbxMeshes(FbxTileLayout& layout) const
 	if (!TryGetTilePixelForLonLat(
 		CenterLonLat, Zoom, centerTile, centerTilePixelX, centerTilePixelY))
 	{
-		fmt::print("FBX 导出失败：无法把项目中心转换为瓦片像素坐标。\n");
+		FbxLog().error("FBX 导出失败：无法把项目中心转换为瓦片像素坐标。");
 		return false;
 	}
 
@@ -5101,7 +5240,7 @@ bool DownTool::DownToolBase::GenerateFbxMeshes(FbxTileLayout& layout) const
             bool visible = false;
             if (!regionClipper.HasVisibleArea(textureGeographicBounds, visible, regionError))
             {
-                fmt::print("FBX 导出失败：{}\n", regionError);
+                FbxLog().error("FBX 导出失败：{}", regionError);
                 return false;
             }
             if (!visible)
@@ -5199,7 +5338,7 @@ bool DownTool::DownToolBase::GenerateFbxMeshes(FbxTileLayout& layout) const
 
 	if (textureInfos.empty())
 	{
-		fmt::print("FBX 导出失败：没有任何贴图与下载范围相交。\n");
+		FbxLog().error("FBX 导出失败：没有任何贴图与下载范围相交。");
 		return false;
 	}
 
@@ -5222,12 +5361,12 @@ bool DownTool::DownToolBase::GenerateFbxMeshes(FbxTileLayout& layout) const
                     shape == FbxPlanetShape::Sphere ? &coordinateContext : nullptr);
                 if (!plan)
                 {
-                    fmt::print("FBX 导出失败：无法生成地形采样网格。\n");
+                    FbxLog().error("FBX 导出失败：无法生成地形采样网格。");
                     return std::vector<FbxMeshData>{};
                 }
                 if (!AddFlattenTerrainSamples(*plan, flattenCoverage, regionError))
                 {
-                    fmt::print("FBX 平整区域采样失败：{}\n", regionError);
+                    FbxLog().error("FBX 平整区域采样失败：{}", regionError);
                     return std::vector<FbxMeshData>{};
                 }
                 SortAndDeduplicateFbxTerrainPoints(plan->horizontalPoints);
@@ -5236,7 +5375,7 @@ bool DownTool::DownToolBase::GenerateFbxMeshes(FbxTileLayout& layout) const
             }
             if (!SynchronizeFbxTerrainMeshPlanEdges(terrainPlans))
             {
-                fmt::print("FBX 导出失败：相邻地形块的采样网格无法对齐。\n");
+                FbxLog().error("FBX 导出失败：相邻地形块的采样网格无法对齐。");
                 return std::vector<FbxMeshData>{};
             }
             fmt::print("FBX 高程采样与网格简化耗时：{:.2f}s\n", SecondsSince(terrainPlanStartTime));
@@ -5278,7 +5417,7 @@ bool DownTool::DownToolBase::GenerateFbxMeshes(FbxTileLayout& layout) const
                                           LatitudeToWebMercatorY(textureInfo.bounds.south)));
                     if (span > kMaximumFbxTerrainGridSize * kMaximumSphereSampleStepMeters)
                     {
-                        fmt::print("FBX 球面块范围过大，请提高导出层级或减小贴图块尺寸。\n");
+                        FbxLog().error("FBX 球面块范围过大，请提高导出层级或减小贴图块尺寸。");
                         return std::vector<FbxMeshData>{};
                     }
                     meshSubdivision =
@@ -5296,7 +5435,7 @@ bool DownTool::DownToolBase::GenerateFbxMeshes(FbxTileLayout& layout) const
 			}
             if (!ClipFbxTerrainMesh(meshData, textureInfo, regionClipper, regionError))
             {
-                fmt::print("FBX 导出失败：{}\n", regionError);
+                FbxLog().error("FBX 导出失败：{}", regionError);
                 return std::vector<FbxMeshData>{};
             }
             if (meshData.indices.empty())
@@ -5309,7 +5448,7 @@ bool DownTool::DownToolBase::GenerateFbxMeshes(FbxTileLayout& layout) const
                                    {coordinateContext, shape, FbxElevationReferenceMeters},
                                    regionError))
                 {
-                    fmt::print("FBX 平整区域处理失败：{}\n", regionError);
+                    FbxLog().error("FBX 平整区域处理失败：{}", regionError);
                     return std::vector<FbxMeshData>{};
                 }
             }
@@ -5361,6 +5500,8 @@ bool DownTool::DownToolBase::GenerateFbxMeshes(FbxTileLayout& layout) const
         }
         fmt::print("{} FBX 输出：{}，{} 个文件，耗时 {:.2f}s\n", name, PathToUtf8String(outputRoot),
                    fbxPerTile_ ? meshDatas.size() : 1, SecondsSince(phaseStartTime));
+        FbxLog().info("{} FBX 输出：{}，{} 个文件", name, PathToUtf8String(outputRoot),
+                      fbxPerTile_ ? meshDatas.size() : 1);
         return true;
     };
 
@@ -5457,6 +5598,7 @@ bool DownTool::DownToolBase::GenerateFbxTextures(const FbxTileLayout& layout) co
 		failedCount.load());
     if (failedCount.load() != 0)
     {
+        FbxLog().warn("FBX 贴图生成失败 {} 张，共 {} 张", failedCount.load(), textureInfos.size());
         return false;
     }
     if (!WriteTextFile(textureRoot / "manifest.json",
@@ -5469,7 +5611,7 @@ bool DownTool::DownToolBase::GenerateFbxTextures(const FbxTileLayout& layout) co
                                             FbxTerrainSampleRateMeters, FbxTerrainMaximumTriangles,
                                             fbxDistanceLod_, fbxPerTile_)))
     {
-		fmt::print("FBX 导出失败：manifest.json 写入失败。\n");
+		FbxLog().error("FBX 导出失败：manifest.json 写入失败。");
         return false;
 	}
     return true;

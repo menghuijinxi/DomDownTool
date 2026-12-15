@@ -19,6 +19,7 @@
 #include <utility>
 #include <vector>
 
+#include "AppLog.h"
 #include "GeographicLib/Geodesic.hpp"
 #include "curl/curl.h"
 #include "opencv2/core.hpp"
@@ -199,8 +200,15 @@ bool DownloadFileWithRetry(
         {
             return true;
         }
-        if (attempt == kDownloadAttemptCount ||
-            IsCancellationRequested(cancellationRequested))
+        const bool cancelled = IsCancellationRequested(cancellationRequested);
+        if (!cancelled)
+        {
+            // 每次失败都记原因，重试成功时也能从日志看出网络是否不稳定。
+            DownTool::GetLogger("Dem")->warn("Copernicus DEM 下载失败（第 {}/{} 次）：{}，地址：{}",
+                                             attempt, kDownloadAttemptCount, error,
+                                             DownTool::MaskUrlSecrets(url));
+        }
+        if (attempt == kDownloadAttemptCount || cancelled)
         {
             break;
         }

@@ -1,74 +1,39 @@
 #include "preview/SearchTrace.h"
 
-#include <chrono>
-#include <ctime>
-#include <fstream>
-#include <iomanip>
-#include <mutex>
-#include <sstream>
-#include <string>
-#include <thread>
+#include <memory>
+
+#include <spdlog/logger.h>
+
+#include "AppLog.h"
 
 namespace
 {
-std::mutex gTraceMutex;
-std::ofstream gTraceFile;
-
-std::string currentTimestamp()
+void writeTrace(spdlog::level::level_enum level, std::string_view component,
+                std::string_view event, std::string_view detail)
 {
-    const auto now = std::chrono::system_clock::now();
-    const auto milliseconds = std::chrono::duration_cast<std::chrono::milliseconds>(
-        now.time_since_epoch()) % 1000;
-    const std::time_t time = std::chrono::system_clock::to_time_t(now);
-    std::tm localTime{};
-#if defined(_WIN32)
-    localtime_s(&localTime, &time);
-#else
-    localtime_r(&time, &localTime);
-#endif
-
-    std::ostringstream timestamp;
-    timestamp << std::put_time(&localTime, "%Y-%m-%d %H:%M:%S") << '.'
-              << std::setfill('0') << std::setw(3) << milliseconds.count();
-    return timestamp.str();
-}
-} // namespace
-
-void DomDownToolPreview::initializeSearchTrace(const std::filesystem::path& logPath)
-{
-    std::error_code directoryError;
-    std::filesystem::create_directories(logPath.parent_path(), directoryError);
-
-    const std::lock_guard lock(gTraceMutex);
-    gTraceFile.close();
-    if (directoryError)
+    const std::shared_ptr<spdlog::logger> logger = DownTool::GetLogger(component);
+    if (!logger->should_log(level))
     {
         return;
     }
-    gTraceFile.open(logPath, std::ios::binary | std::ios::trunc);
-    if (gTraceFile)
+    if (detail.empty())
     {
-        gTraceFile << currentTimestamp() << " [thread=" << std::this_thread::get_id()
-                   << "] [App] trace_initialized path=" << logPath.string() << '\n';
-        gTraceFile.flush();
+        logger->log(level, "{}", event);
+        return;
     }
+    // 记录里常带完整请求地址，高德 key、天地图 tk 不能原样写进日志。
+    logger->log(level, "{} {}", event, DownTool::MaskUrlSecrets(detail));
 }
+} // namespace
 
 void DomDownToolPreview::writeSearchTrace(std::string_view component, std::string_view event,
                                           std::string_view detail)
 {
-    const std::lock_guard lock(gTraceMutex);
-    if (!gTraceFile)
-    {
-        return;
-    }
+    writeTrace(spdlog::level::info, component, event, detail);
+}
 
-    gTraceFile << currentTimestamp() << " [thread=" << std::this_thread::get_id() << "] ["
-               << component << "] " << event;
-    if (!detail.empty())
-    {
-        gTraceFile << ' ' << detail;
-    }
-    gTraceFile << '\n';
-    gTraceFile.flush();
+void DomDownToolPreview::writeSearchDebugTrace(std::string_view component,
+                                               std::string_view event, std::string_view detail)
+{
+    writeTrace(spdlog::level::debug, component, event, detail);
 }

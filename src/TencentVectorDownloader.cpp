@@ -16,6 +16,7 @@
 #include "curl/curl.h"
 #include "fmt/format.h"
 
+#include "AppLog.h"
 #include "GCJ02GoogleDownBase.h"
 #include "TencentVectorDecoder.h"
 
@@ -86,6 +87,16 @@ namespace
         const CURLcode status = curl_easy_perform(handle.get());
         if (status != CURLE_OK)
         {
+            // 取消下载时进度回调会中止传输，这不是请求失败。
+            if (status != CURLE_ABORTED_BY_CALLBACK)
+            {
+                // 打开了 FAILONERROR，HTTP 错误码只能从这里取到。
+                long responseCode = 0;
+                curl_easy_getinfo(handle.get(), CURLINFO_RESPONSE_CODE, &responseCode);
+                DownTool::GetLogger("Gis")->warn("腾讯 GIS 请求失败：{}，HTTP {}，地址：{}",
+                                                 curl_easy_strerror(status), responseCode,
+                                                 DownTool::MaskUrlSecrets(url));
+            }
             throw std::runtime_error("腾讯 GIS 请求失败：" +
                                      std::string(curl_easy_strerror(status)));
         }

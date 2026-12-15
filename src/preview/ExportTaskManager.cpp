@@ -26,6 +26,7 @@
 #include "AmapBuildingFbxExporter.h"
 #include "AmapVectorDownloader.h"
 #include "AmapVectorShapefileWriter.h"
+#include "AppLog.h"
 #include "CopernicusDem.h"
 #include "DownToolBase.h"
 #include "RasterDownloader.h"
@@ -58,6 +59,12 @@ using DomDownToolPreview::ExportSourceEntry;
 using DomDownToolPreview::ExportSourceKind;
 
 constexpr auto kProgressNotificationInterval = std::chrono::milliseconds(100);
+
+spdlog::logger& ExportLog()
+{
+    static const std::shared_ptr<spdlog::logger> logger = DownTool::GetLogger("Export");
+    return *logger;
+}
 
 std::string NormalizeImageFormat(std::string value)
 {
@@ -1722,6 +1729,8 @@ ExportTaskRecord ReadTaskRecord(const Json& item)
 
 void MarkInterrupted(ExportTaskRecord& record)
 {
+    // 只在读到未完成的旧记录时调用，通常说明上次是崩溃或被强制结束的。
+    ExportLog().warn("任务 {}（{}）上次退出时尚未完成，已标记为中断", record.id, record.title);
     record.state = ExportTaskState::Failed;
     record.stage = "已中断";
     record.finishedAt = CurrentTimeText();
@@ -2024,6 +2033,8 @@ std::string DomDownToolPreview::ExportTaskManager::Enqueue(const ExportConfigura
         record.stage = "记录失败";
         record.finishedAt = CurrentTimeText();
         record.error = recordError;
+        ExportLog().error("任务 {}（{}）转换记录写入失败，未加入队列：{}", taskId, record.title,
+                          recordError);
     }
     std::unique_lock fileLock(recordsFileMutex_);
     {
@@ -2035,12 +2046,17 @@ std::string DomDownToolPreview::ExportTaskManager::Enqueue(const ExportConfigura
         const std::lock_guard lock(mutex_);
         std::erase_if(records_, [&](const auto& item) { return item.id == taskId; });
         error = "无法保存任务记录或路径索引，请检查输出目录和 cache 的写入权限。";
+        ExportLog().error("任务 {} 已撤销：{}", taskId, error);
         return {};
     }
     if (recordWritten)
     {
-        const std::lock_guard lock(mutex_);
-        queue_.push_back(QueuedExport{taskId, configuration});
+        {
+            const std::lock_guard lock(mutex_);
+            queue_.push_back(QueuedExport{taskId, configuration});
+        }
+        ExportLog().info("任务 {}（{}）已排队：{}，输出 {}", taskId, record.title, record.detail,
+                         record.outputPath);
     }
     fileLock.unlock();
     condition_.notify_one();
@@ -2114,12 +2130,15 @@ bool DomDownToolPreview::ExportTaskManager::Restart(std::string_view taskId,
         {
             error += "请检查任务目录的写入权限。";
         }
+        ExportLog().error("任务 {} 重新下载未开始：{}", taskId, error);
         return false;
     }
     {
         const std::lock_guard lock(mutex_);
         const auto record = std::ranges::find(records_, taskId, &ExportTaskRecord::id);
         queue_.push_back(QueuedExport{record->id, *record->configuration, true});
+        ExportLog().info("任务 {}（{}）已排队在原目录重新下载：{}", record->id, record->title,
+                         record->detail);
     }
     fileLock.unlock();
     condition_.notify_one();
@@ -2202,6 +2221,7 @@ bool DomDownToolPreview::ExportTaskManager::Cancel(std::string_view taskId)
             record->stage = "已取消";
             record->finishedAt = CurrentTimeText();
             changed = true;
+            ExportLog().info("任务 {} 在排队中被取消", record->id);
         }
         else if (record->state == ExportTaskState::Running)
         {
@@ -2216,6 +2236,7 @@ bool DomDownToolPreview::ExportTaskManager::Cancel(std::string_view taskId)
             }
             record->stage = "正在取消";
             changed = true;
+            ExportLog().info("任务 {} 请求取消", record->id);
         }
     }
     if (changed)
@@ -2360,6 +2381,7 @@ void DomDownToolPreview::ExportTaskManager::WorkerLoop()
             }
             record->state = ExportTaskState::Running;
             record->stage = "准备导出";
+            ExportLog().info("任务 {}（{}）开始执行", record->id, record->title);
         }
         SaveRecords(queuedExport.taskId);
         NotifyChanged();
@@ -3650,6 +3672,11 @@ void DomDownToolPreview::ExportTaskManager::UpdateProgress(
             return;
         }
         const bool stageChanged = record->stage != stage;
+        if (stageChanged)
+        {
+            // 阶段名不含计数，只在切换时记一行，能看出任务停在哪一步。
+            ExportLog().info("任务 {} 阶段：{}", record->id, stage);
+        }
         record->stage = std::move(stage);
         record->progress = std::max(record->progress, std::clamp(progress, 0., 1.));
         record->completed = completed;
@@ -3690,10 +3717,21 @@ void DomDownToolPreview::ExportTaskManager::FinishTask(
         if (state == ExportTaskState::Succeeded)
         {
             record->progress = 1.;
+            ExportLog().info("任务 {} 完成，输出 {}", record->id, record->outputPath);
+        }
+        else if (state == ExportTaskState::Canceled)
+        {
+            ExportLog().info("任务 {} 已取消", record->id);
+        }
+        else
+        {
+            ExportLog().error("任务 {} 失败：{}", record->id,
+                              record->error.empty() ? "未知原因" : record->error);
         }
     }
     if (!SaveRecords(taskId))
     {
+        ExportLog().error("任务 {} 的最终记录写入失败", taskId);
         const std::lock_guard lock(mutex_);
         const auto record = std::ranges::find(records_, taskId, &ExportTaskRecord::id);
         if (record != records_.end())
@@ -3801,6 +3839,13 @@ void DomDownToolPreview::ExportTaskManager::LoadRecords()
             record.title = record.id;
         }
         records_.push_back(std::move(record));
+    }
+    ExportLog().info("已读取 {} 个导出任务记录，{} 个任务目录暂时无法读取", records_.size(),
+                     unavailableDirectories_.size());
+    if (preserveDamagedIndex_)
+    {
+        ExportLog().warn("任务索引 {} 含有无法解析的内容，下次保存前会先备份原文件",
+                         PathToUtf8(recordsPath_));
     }
     if (!migrate && !preserveDamagedIndex_)
     {

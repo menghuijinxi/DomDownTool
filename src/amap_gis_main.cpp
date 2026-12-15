@@ -19,6 +19,7 @@
 #endif
 
 #include "AmapVectorPngDownloader.h"
+#include "AppLog.h"
 
 namespace
 {
@@ -478,6 +479,11 @@ int main(int argumentCount, char* arguments[])
 #if defined(_WIN32)
     SetConsoleOutputCP(CP_UTF8);
 #endif
+    // 下载器的警告和错误写在日志里；命令行不写日志文件，仍然打印到控制台。
+    DownTool::AppLogOptions logOptions;
+    logOptions.SetConsoleWarnings(true);
+    std::string logError;
+    DownTool::InitializeAppLog(logOptions, logError);
 
     ApplicationOptions options = MakeDefaultOptions();
     std::string error;

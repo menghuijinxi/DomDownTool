@@ -2651,7 +2651,10 @@ void DomDownToolPreview::PreviewController::attachRuntime(skui::Runtime& runtime
                 if (directory)
                 {
                     std::string message;
-                    exportTaskManager_.ScanExistingTasks(*directory, message);
+                    const bool scanned = exportTaskManager_.ScanExistingTasks(*directory, message);
+                    writeSearchTrace("Controller", scanned ? "tasks_scan_complete"
+                                                           : "tasks_scan_failed",
+                                     "directory=" + pathToUtf8(*directory) + " " + message);
                     UpdateTaskUi(runtime);
                     runtime.setTextById("task-scan-result", message);
                     requestRedraw();

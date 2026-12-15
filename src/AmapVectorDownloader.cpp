@@ -19,6 +19,7 @@
 #include "nlohmann/json.hpp"
 
 #include "AmapVectorDecoder.h"
+#include "AppLog.h"
 #include "TencentVectorDownloader.h"
 #include "BaiduVectorDownloader.h"
 
@@ -780,6 +781,11 @@ DownTool::AmapVectorDownloadResult DownTool::AmapVectorDownloader::DownloadTiles
                             options, tasks[taskIndex], taskResult);
                         if (!success)
                         {
+                            // 首个失败会让其余线程停止领取任务，这里只会记下少数几条。
+                            const DownTool::AmapVectorTile& tile = tasks[taskIndex].tile;
+                            DownTool::GetLogger("Gis")->warn(
+                                "高德 GIS 瓦片 z{} ({}, {}) 类型 {} 下载失败：{}", tile.zoom, tile.x,
+                                tile.y, tasks[taskIndex].type, taskResult.error);
                             setFirstError(taskResult.error);
                         }
                         reportProgress(

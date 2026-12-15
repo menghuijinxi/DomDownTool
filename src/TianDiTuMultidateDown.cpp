@@ -14,6 +14,7 @@
 #include <string>
 #include <utility>
 
+#include "AppLog.h"
 #include "curl/curl.h"
 #include "fmt/format.h"
 #include "nlohmann/json.hpp"
@@ -21,6 +22,12 @@
 namespace
 {
     using Json = nlohmann::json;
+
+	spdlog::logger& DownloadLog()
+	{
+		static const std::shared_ptr<spdlog::logger> logger = DownTool::GetLogger("Download");
+		return *logger;
+	}
 
 	constexpr double MinLatitude = -90.;
 	constexpr double MaxLatitude = 90.;
@@ -502,6 +509,7 @@ void DownTool::TianDiTuMultidateDown::StartDown()
 	const std::string originalCachePath = CachePath;
 	CachePath = fmt::format("{}/{}", originalCachePath, GetLayerCacheName());
 	fmt::print("多时相天地图：下载年份：{}\n", GetLayerCacheName());
+	DownloadLog().info("多时相天地图：下载年份：{}", GetLayerCacheName());
 	if (bTransparentPlaceholderForEmptyTiles && !bUseLatestYear)
 	{
 		StartDownWithTransparentEmptyTiles();
@@ -521,6 +529,8 @@ void DownTool::TianDiTuMultidateDown::StartDownWithTransparentEmptyTiles()
 	if (stalePlaceholderCount != 0)
 	{
 		fmt::print("多时相天地图：{} 个历史透明占位已清理并重新请求。\n",
+			stalePlaceholderCount);
+		DownloadLog().info("多时相天地图：{} 个历史透明占位已清理并重新请求。",
 			stalePlaceholderCount);
 	}
 
@@ -546,13 +556,15 @@ void DownTool::TianDiTuMultidateDown::StartDownWithTransparentEmptyTiles()
 	{
 		fmt::print("多时相天地图：{} 个历史覆盖不可用瓦片已转为透明占位。\n",
 			placeholderCount);
+		DownloadLog().info("多时相天地图：{} 个历史覆盖不可用瓦片已转为透明占位。",
+			placeholderCount);
 	}
 
 	std::vector<Tile> failedTiles = ScanCacheAndCollectPendingTiles(
 		targetTiles, "透明占位后缓存检测", false, true);
 	if (!failedTiles.empty())
 	{
-		fmt::print("多时相天地图：透明占位后仍有 {} 个瓦片不可用，跳过后处理。\n",
+		DownloadLog().warn("多时相天地图：透明占位后仍有 {} 个瓦片不可用，跳过后处理。",
 			failedTiles.size());
 		return;
 	}
@@ -927,7 +939,7 @@ bool DownTool::TianDiTuMultidateDown::PrepareMultidateLayer()
 	{
 		if (!EnsureRegion())
 		{
-			fmt::print("多时相天地图：指定年份 {} 已有 key，但无法获取区域参数。\n",
+			DownloadLog().error("多时相天地图：指定年份 {} 已有 key，但无法获取区域参数。",
 				ResolvedYear);
 			return false;
 		}
@@ -942,11 +954,11 @@ bool DownTool::TianDiTuMultidateDown::PrepareMultidateLayer()
 	{
 		if (bUseLatestYear)
 		{
-			fmt::print("多时相天地图：无法获取区域参数，改用最新 WMTS 影像。\n");
+			DownloadLog().warn("多时相天地图：无法获取区域参数，改用最新 WMTS 影像。");
 			return true;
 		}
 
-		fmt::print("多时相天地图：无法获取区域参数，不能解析年份 {}。\n", SelectedYear);
+		DownloadLog().error("多时相天地图：无法获取区域参数，不能解析年份 {}。", SelectedYear);
 		return false;
 	}
 
@@ -955,11 +967,11 @@ bool DownTool::TianDiTuMultidateDown::PrepareMultidateLayer()
 	{
 		if (bUseLatestYear)
 		{
-			fmt::print("多时相天地图：时间线接口不可用，改用最新 WMTS 影像。\n");
+			DownloadLog().warn("多时相天地图：时间线接口不可用，改用最新 WMTS 影像。");
 			return true;
 		}
 
-		fmt::print("多时相天地图：时间线接口不可用，不能解析年份 {}。\n", SelectedYear);
+		DownloadLog().error("多时相天地图：时间线接口不可用，不能解析年份 {}。", SelectedYear);
 		return false;
 	}
 
@@ -968,11 +980,11 @@ bool DownTool::TianDiTuMultidateDown::PrepareMultidateLayer()
 	{
 		if (bUseLatestYear)
 		{
-			fmt::print("多时相天地图：当前范围没有可用时间线，改用最新 WMTS 影像。\n");
+			DownloadLog().warn("多时相天地图：当前范围没有可用时间线，改用最新 WMTS 影像。");
 			return true;
 		}
 
-		fmt::print("多时相天地图：当前范围没有年份 {} 的影像。\n", SelectedYear);
+		DownloadLog().error("多时相天地图：当前范围没有年份 {} 的影像。", SelectedYear);
 		return false;
 	}
 
@@ -980,6 +992,8 @@ bool DownTool::TianDiTuMultidateDown::PrepareMultidateLayer()
 	ResolvedKey = selectedRecord.key;
 	SetTimelineTileUrlTemplate();
 	fmt::print("多时相天地图：使用 {} 年影像，key={}\n", ResolvedYear, ResolvedKey);
+	// 图层 key 是瓦片地址里的访问参数，按密钥对待，日志里不记。
+	DownloadLog().info("多时相天地图：使用 {} 年影像", ResolvedYear);
 	return true;
 }
 
@@ -1000,7 +1014,7 @@ bool DownTool::TianDiTuMultidateDown::FetchTimelineRecords(
 	HttpResponse response;
 	if (!HttpGet(url, GetRequestHeaders({}), response))
 	{
-		fmt::print("多时相天地图：时间线请求失败，url={}\n", url);
+		DownloadLog().warn("多时相天地图：时间线请求失败，url={}", DownTool::MaskUrlSecrets(url));
 		return false;
 	}
 
@@ -1009,20 +1023,20 @@ bool DownTool::TianDiTuMultidateDown::FetchTimelineRecords(
 		const std::string location = GetResponseHeader(response, "location");
 		if (location.empty())
 		{
-			fmt::print("多时相天地图：时间线接口 HTTP {}，url={}\n",
+			DownloadLog().warn("多时相天地图：时间线接口 HTTP {}，url={}",
 				response.statusCode,
-				url);
+				DownTool::MaskUrlSecrets(url));
 		}
 		else
 		{
-			fmt::print("多时相天地图：时间线接口 HTTP {}，Location={}\n",
+			DownloadLog().warn("多时相天地图：时间线接口 HTTP {}，Location={}",
 				response.statusCode,
-				location);
+				DownTool::MaskUrlSecrets(location));
 		}
 
 		if (location.find("oauth.tianditu.gov.cn/login") != std::string::npos)
 		{
-			fmt::print("多时相天地图：时间线接口需要登录态，自动解析年份前请调用 SetSessionCookie() 传入浏览器 Cookie。\n");
+			DownloadLog().warn("多时相天地图：时间线接口需要登录态，自动解析年份前请调用 SetSessionCookie() 传入浏览器 Cookie。");
 		}
 
 		return false;
@@ -1031,13 +1045,17 @@ bool DownTool::TianDiTuMultidateDown::FetchTimelineRecords(
 	if (!ParseTimelineRecords(response.body, records))
 	{
 		const std::string contentType = GetResponseHeader(response, "content-type");
-		fmt::print("多时相天地图：时间线接口返回内容无法解析，Content-Type={}，body={}\n",
+		// 错误页可能回显带 tk 的请求地址，正文预览同样打码。
+		DownloadLog().warn("多时相天地图：时间线接口返回内容无法解析，Content-Type={}，body={}",
 			contentType.empty() ? "unknown" : contentType,
-			BuildBodyPreview(response.body));
+			DownTool::MaskUrlSecrets(BuildBodyPreview(response.body)));
 		return false;
 	}
 
 	fmt::print("多时相天地图：解析到 {} 个时间线记录，可用年份：{}。\n",
+		records.size(),
+		BuildAvailableYearText(records));
+	DownloadLog().info("多时相天地图：解析到 {} 个时间线记录，可用年份：{}。",
 		records.size(),
 		BuildAvailableYearText(records));
 	return true;

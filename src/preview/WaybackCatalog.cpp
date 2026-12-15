@@ -8,6 +8,7 @@
 #include "curl/curl.h"
 
 #include "../SystemProxy.h"
+#include "AppLog.h"
 
 namespace
 {
@@ -75,6 +76,10 @@ std::string FetchCatalog(std::stop_token stop)
     curl_easy_getinfo(easy.get(), CURLINFO_RESPONSE_CODE, &status);
     if (!stop.stop_requested() && !proxy.empty() && (result != CURLE_OK || status != 200))
     {
+        // 代理地址可能带账号密码，日志不记。
+        DownTool::GetLogger("Wayback")->info(
+            "经系统代理请求 Wayback 目录失败：{}，HTTP {}，改为直连重试",
+            curl_easy_strerror(result), status);
         // 目录与瓦片分属不同域名，代理故障不应阻止可直连的公开目录。
         text.clear();
         curl_easy_setopt(easy.get(), CURLOPT_PROXY, "");
@@ -130,6 +135,10 @@ bool DomDownToolPreview::WaybackCatalog::Refresh()
         }
         catch (const std::exception& error)
         {
+            if (!stop.stop_requested())
+            {
+                DownTool::GetLogger("Wayback")->warn("Wayback 目录加载失败：{}", error.what());
+            }
             result.emplace(std::string(error.what()));
         }
         if (stop.stop_requested())
